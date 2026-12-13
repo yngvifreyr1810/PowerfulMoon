@@ -39,19 +39,27 @@ typedef struct {
     size_t len, cap;
 } Str;
 
+static void comp_main(Str *s, uint32_t omap);  // (the HDR composite's main: below)
+
 static void sp(Str *s, const char *fmt, ...) {
+    if (!s->buf) {
+        s->cap = 4096;
+        s->buf = malloc(s->cap);
+    }
     va_list ap, ap2;
     va_start(ap, fmt);
     va_copy(ap2, ap);
-    int n = vsnprintf(NULL, 0, fmt, ap);
+    size_t avail = s->cap - s->len;
+    int n = vsnprintf(s->buf + s->len, avail, fmt, ap);
     va_end(ap);
-    if (s->len + n + 1 > s->cap) {
-        s->cap = (s->len + n + 1) * 2;
+    if (n < 0) { va_end(ap2); return; }
+    if ((size_t)n >= avail) {
+        s->cap = (s->len + (size_t)n + 1) * 2;
         s->buf = realloc(s->buf, s->cap);
+        vsnprintf(s->buf + s->len, (size_t)n + 1, fmt, ap2);
     }
-    vsnprintf(s->buf + s->len, n + 1, fmt, ap2);
     va_end(ap2);
-    s->len += n;
+    s->len += (size_t)n;
 }
 
 typedef struct {
@@ -66,6 +74,7 @@ typedef struct {
     uint32_t in_attr_mask, out_attr_mask;
     uint32_t vs_in_comp[32];
     bool uses_branches, uses_cc, uses_local, uses_shared, uses_vid, uses_iid, uses_frag_coord, uses_front_facing, uses_lane;
+    bool uses_point_coord;
     bool uses_vote, uses_indexed_ipa, uses_workgroup_barrier;
     bool uses_rscale;  // resolution-scale table (fragment/compute only)
     uint32_t flat_mask;           // fragment inputs using constant (flat) interpolation
@@ -79,8 +88,12 @@ typedef struct {
     int ipa_mul;   // its multiplier register (mode 1: the result is the "pass" value attr/w times this register)
     // GLSL (fields kept last: the MSL path's layout, including its out-of-range reg_used writes, is unchanged)
     bool bloom_prefilter;
-    bool bloom_smooth;  // (the HDR composite: its quarter-resolution glow inputs read through a B-spline, bloomUp)
+    bool soft_shadow;   // (key->soft_shadow: 2D (array) shadow compares through softShadow)
+    bool glow_chain;    // (key->glow_chain: the glow chain drawn larger - its 2D reads through glowTap, #102)
+    bool bloom_smooth;  // (the HDR composite, key->glow_comp: its 2D inputs read through bloomUp, steered per input)
+    bool comp_hdr;      // (the same composite: its body a function, comp_, run by an HDR / grading main - see comp_main)
     bool far_smooth;    // (the distant-view panorama: RGBM texels decoded before a B-spline enlargement, farSample)
+    bool hud_smooth;    // (a layout's draw, key->hud_filter: enlarged textures through hudSample)
     bool glsl;               // emit Vulkan GLSL: dialect-specific constructs here, the rest via glsl_rewrite()
     bool uses_gmem_store;    // STG present: the gmem buffer is not readonly
     uint32_t cbuf_need[18];  // highest constant vec4 index + 1 per cbuf (array size of the GLSL block)
@@ -305,7 +318,10 @@ static void attr_load(Ctx *c, int dst, uint32_t addr, const char *idx) {
                 } else sprintf(e, "as_type<uint>(in.v%d[%d])", a, comp);
             }
         } else if (addr == 0x3FC) { c->uses_front_facing = true; strcpy(e, "(front_facing ? 0xFFFFFFFFu : 0u)"); }
-        else if (addr == 0x2E0 || addr == 0x2E4) { sprintf(e, "as_type<uint>(point_coord[%d])", (addr >> 2) & 1); }
+        else if (addr == 0x2E0 || addr == 0x2E4) {  // (GLSL: point_coord becomes gl_PointCoord; MSL: the input struct's field)
+            c->uses_point_coord = true;
+            sprintf(e, c->glsl ? "as_type<uint>(point_coord[%d])" : "as_type<uint>(in.point_coord[%d])", (addr >> 2) & 1);
+        }
         else { sprintf(e, "0u /* attr %#x */", addr); }
     } else {
         sprintf(e, "0u /* attr %#x */", addr);
@@ -686,13 +702,27 @@ static void glsl_sample(Ctx *c, char *out, int slot, const char *const *co, cons
     }
     char e[2000], ex[300] = "";
     if (extra) snprintf(ex, sizeof ex, ", %s", extra);
-    if (c->far_smooth && slot == 0 && type == TEXTYPE_2D && !t->shadow && !off && lod_kind == 0 && !layer &&
+    if (c->hud_smooth && !t->shadow && !off && lod_kind == 0 && ((type == TEXTYPE_2D && !layer) || (type == TEXTYPE_2D_ARRAY && layer))) {
+        c->uses_rscale = true;
+        snprintf(e, sizeof e, "hudSample%s(t%d, %s, rscale[%d])", layer ? "A" : "", slot, P, slot + 1);
+    } else if (c->far_smooth && slot == 0 && type == TEXTYPE_2D && !t->shadow && !off && lod_kind == 0 && !layer &&
         c->stage == STAGE_FRAGMENT) {
         c->uses_rscale = true;
         snprintf(e, sizeof e, "farSample(t0, %s, rscale[1])", P);
-    } else if (c->bloom_smooth && slot <= 1 && type == TEXTYPE_2D && !t->shadow && !off && lod_kind <= 1) {
+    } else if (c->soft_shadow && t->shadow && c->stage == STAGE_FRAGMENT && lod_kind == 0 &&
+               ((type == TEXTYPE_2D && !layer) || (type == TEXTYPE_2D_ARRAY && layer))) {
         c->uses_rscale = true;
-        snprintf(e, sizeof e, "bloomUp(t%d, %s, %s, rscale[%d])", slot, P, lod_kind == 1 ? lod : "0.0f", slot + 1);
+        snprintf(e, sizeof e, "softShadow%s(t%d, %s, rscale[%d])", layer ? "A" : "", slot, P, slot + 1);
+    } else if (c->glow_chain && type == TEXTYPE_2D && !t->shadow && !off && lod_kind <= 1 && !layer) {
+        c->uses_rscale = true;
+        snprintf(e, sizeof e, "glowTap(t%d, %s, %s, rscale[%d])", slot, P, lod_kind == 1 ? lod : "0.0f", slot + 1);
+    } else if (c->bloom_smooth && type == TEXTYPE_2D && !t->shadow && !off && lod_kind <= 1) {
+        c->uses_rscale = true;
+        if (c->comp_hdr && slot < 8)  // (comp_main: the scene's light at another exposure - hk_ per input)
+            snprintf(e, sizeof e, "(bloomUp(t%d, %s, %s, rscale[%d]) * vec4(vec3(hk_[%d]), 1.0f))", slot, P,
+                     lod_kind == 1 ? lod : "0.0f", slot + 1, slot);
+        else
+            snprintf(e, sizeof e, "bloomUp(t%d, %s, %s, rscale[%d])", slot, P, lod_kind == 1 ? lod : "0.0f", slot + 1);
     } else if (c->bloom_prefilter && slot == 1 && type == TEXTYPE_2D && !t->shadow && lod_kind <= 1) {
         c->uses_rscale = true;
         snprintf(e, sizeof e, "bloomSample(t%d, %s, %s, rscale[%d].xy)", slot, P,
@@ -908,19 +938,26 @@ static void emit_tex(Ctx *c, uint64_t w, bool bindless) {
     } else if (lod_mode == 1) {
         strcpy(lod, ", level(0)");
     }
+    char aoffi_expr[192] = "";
     if (aoffi) {
         c->reg_used[pr] = 1;
-        sprintf(off, ", int2(int(r%d << 28) >> 28, int(r%d << 24) >> 28)", pr, pr);
+        // MSL sample(..., int2 offset) requires a compile-time constant; shift UVs by texel offset for runtime AOFFI (#231).
+        if (ncoord == 2)
+            sprintf(aoffi_expr, " + float2(float(int(r%d << 28) >> 28), float(int(r%d << 24) >> 28)) / float2(max(t%d.get_width(), 1u), max(t%d.get_height(), 1u))",
+                    pr, pr, slot, slot);
+        else if (ncoord == 3)
+            sprintf(aoffi_expr, " + float3(float(int(r%d << 28) >> 28), float(int(r%d << 24) >> 28), float(int(r%d << 20) >> 28)) / float3(max(t%d.get_width(), 1u), max(t%d.get_height(), 1u), max(t%d.get_depth(), 1u))",
+                    pr, pr, pr, slot, slot, slot);
         pr++;
     }
     if (dc) { c->reg_used[pr] = 1; sprintf(dref, "as_type<float>(r%d)", pr); pr++; }
     const char *vec = ncoord == 1 ? "" : ncoord == 2 ? "float2" : "float3";
     char call[1024];
     if (dc)
-        sprintf(call, "float4(t%d.sample_compare(s%d, %s(%s)%s%s, %s%s%s))", slot, slot, vec, coords, array ? ", " : "",
+        sprintf(call, "float4(t%d.sample_compare(s%d, %s(%s)%s%s%s, %s%s%s))", slot, slot, vec, coords, aoffi_expr, array ? ", " : "",
                 layer, dref, lod, off);
     else
-        sprintf(call, "t%d.sample(s%d, %s(%s)%s%s%s%s)", slot, slot, vec, coords, array ? ", " : "", layer, lod, off);
+        sprintf(call, "t%d.sample(s%d, %s(%s)%s%s%s%s%s)", slot, slot, vec, coords, aoffi_expr, array ? ", " : "", layer, lod, off);
     write_tex_result(c, slot, call, mask, d, RZ, false, false);
 }
 
@@ -1061,8 +1098,7 @@ static int bindless_index(Ctx *c, uint32_t pc, int hreg) {
 }
 
 // TMML / TMML.B: the level of detail a sample at the coordinates would use, in fixed point with 8 fractional bits:
-// x = the level accessed (clamped), y = the computed one (signed). GLSL only (textureQueryLod; fragment shaders):
-// Odyssey's sparkle / dust effects. MSL keeps failing on it as an unknown instruction.
+// x = the level accessed (clamped), y = the computed one (signed), in fragment shaders.
 static void emit_tmml(Ctx *c, uint64_t w, uint32_t pc, bool bindless) {
     int d = (int)bits(w, 0, 8), a = (int)bits(w, 8, 8), ttype = (int)bits(w, 28, 3);
     uint32_t mask = (uint32_t)bits(w, 31, 4);
@@ -1079,10 +1115,18 @@ static void emit_tmml(Ctx *c, uint64_t w, uint32_t pc, bool bindless) {
     int slot = tex_slot(c, (uint32_t)index, type_of[ttype], false, ttype == 1 || ttype == 3 || ttype == 7);
     char co[256] = "";
     int n = 0;
+    const char *cast = c->glsl ? "as_f" : "as_type<float>";
     for (int i = 0; i < ncoord[ttype]; i++)
-        n += sprintf(co + n, "%sas_f(%s)", i ? ", " : "", R(a == RZ ? RZ : a + first + i));
-    const char *vt = ncoord[ttype] == 1 ? "" : ncoord[ttype] == 2 ? "vec2" : "vec3";
-    sp(&c->body, "    { vec2 lod_ = textureQueryLod(t%d, %s(%s));\n", slot, vt, co);
+        n += sprintf(co + n, "%s%s(%s)", i ? ", " : "", cast, R(a == RZ ? RZ : a + first + i));
+    if (c->glsl) {
+        const char *vt = ncoord[ttype] == 1 ? "" : ncoord[ttype] == 2 ? "vec2" : "vec3";
+        sp(&c->body, "    { vec2 lod_ = textureQueryLod(t%d, %s(%s));\n", slot, vt, co);
+    } else {
+        // MSL calculate_clamped_lod / calculate_unclamped_lod return scalar float and take no array layer (#231).
+        const char *mt = ncoord[ttype] == 1 ? "" : ncoord[ttype] == 2 ? "float2" : "float3";
+        sp(&c->body, "    { float2 lod_ = float2(t%d.calculate_clamped_lod(s%d, %s(%s)), t%d.calculate_unclamped_lod(s%d, %s(%s)));\n",
+           slot, slot, mt, co, slot, slot, mt, co);
+    }
     int r = d;
     if ((mask & 1) && r != RZ) { c->reg_used[r] = 1; sp(&c->body, "      r%d = uint(max(lod_.x, 0.0f) * 256.0f);\n", r); }
     if (mask & 1) r = r == RZ ? RZ : r + 1;
@@ -1304,9 +1348,9 @@ static void emit_insn(Ctx *c, uint64_t w, uint32_t pc) {
         emit_surface(c, w, SHADER_IMAGE_WRITE);
     } else if (c->glsl && c->stage == STAGE_COMPUTE && OPM(0xea08000000000000ull, 0xfff8000000000000ull)) {  // SUATOM.S32 ADD
         emit_surface(c, w, SHADER_IMAGE_ATOMIC);
-    } else if (c->glsl && OPM(0xdf58000000000000ull, 0xfff8000000000000ull)) {  // TMML (MSL: not yet, unknown as before)
+    } else if (OPM(0xdf58000000000000ull, 0xfff8000000000000ull)) {  // TMML
         emit_tmml(c, w, pc, false);
-    } else if (c->glsl && OPM(0xdf60000000000000ull, 0xfff8000000000000ull)) {  // TMML.B (bindless)
+    } else if (OPM(0xdf60000000000000ull, 0xfff8000000000000ull)) {  // TMML.B (bindless)
         emit_tmml(c, w, pc, true);
     } else if (OPM(0xdf48000000000000ull, 0xfff8000000000000ull)) {  // TXQ
         uint32_t index = (uint32_t)bits(w, 36, 13);
@@ -1545,17 +1589,17 @@ static void emit_insn(Ctx *c, uint64_t w, uint32_t pc) {
     } else if (OPM(0x1400000000000000ull, 0xfc00000000000000ull)) {  // ISCADD32I
         sprintf(t, "((%s << %du) + 0x%08xu)", R(a), (int)bits(w, 53, 5), (uint32_t)bits(w, 20, 32));
         set_reg(c, d, t);
-    } else if (c->glsl && (OPM(0x5bd0000000000000ull, 0xfff8000000000000ull) || OPM(0x4bd0000000000000ull, 0xfff0000000000000ull) ||
-                           OPM(0x36d0000000000000ull, 0xfef8000000000000ull))) {
+    } else if (OPM(0x5bd0000000000000ull, 0xfff8000000000000ull) || OPM(0x4bd0000000000000ull, 0xfff0000000000000ull) ||
+               OPM(0x36d0000000000000ull, 0xfef8000000000000ull)) {
         // LEA (lo): d = (a << scale) + b, .NEG negates a, .X adds the carry, .CC sets it (64-bit address math)
         bool neg = bits(w, 45, 1), x = bits(w, 46, 1), wcc = bits(w, 47, 1);
         if (x || wcc) c->uses_cc = true;
-        sp(&c->body, "    { uint64_t sum = uint64_t(%s%s << %du) + uint64_t(%s)%s;\n", neg ? "-" : "", R(a), (int)bits(w, 39, 5),
-           B(false), x ? " + uint64_t(cc)" : "");
+        sp(&c->body, "    { ulong sum = ulong(%s%s << %du) + ulong(%s)%s;\n", neg ? "-" : "", R(a), (int)bits(w, 39, 5),
+           B(false), x ? " + ulong(cc)" : "");
         if (wcc) sp(&c->body, "      cc = uint(sum >> 32);\n");
         if (d != RZ) { c->reg_used[d] = 1; sp(&c->body, "      r%d = uint(sum);\n", d); }
         sp(&c->body, "    }\n");
-    } else if (c->glsl && (OPM(0x5bd8000000000000ull, 0xfff8000000000000ull) || OPM(0x1800000000000000ull, 0xfc00000000000000ull))) {
+    } else if (OPM(0x5bd8000000000000ull, 0xfff8000000000000ull) || OPM(0x1800000000000000ull, 0xfc00000000000000ull)) {
         // LEA.HI: d = b + bits [32 - scale, 64 - scale) of the 64-bit offset c:a (reg39 high, a low), .NEG / .X / .CC
         bool cb = (w >> 60) == 1;
         int scale = cb ? (int)bits(w, 51, 5) : (int)bits(w, 28, 5);
@@ -1563,9 +1607,9 @@ static void emit_insn(Ctx *c, uint64_t w, uint32_t pc) {
         char bb[128];
         const char *base = cb ? cbuf_ref(c, (int)bits(w, 34, 5), bits(w, 20, 14) * 4, NULL, bb) : R((int)bits(w, 20, 8));
         if (x || wcc) c->uses_cc = true;
-        sp(&c->body, "    { uint64_t off = (uint64_t(%s) << 32) | uint64_t(%s);%s\n", R((int)bits(w, 39, 8)), R(a),
-           neg ? " off = uint64_t(0) - off;" : "");
-        sp(&c->body, "      uint64_t sum = uint64_t(%s) + uint64_t(uint(off >> %du))%s;\n", base, 32 - scale, x ? " + uint64_t(cc)" : "");
+        sp(&c->body, "    { ulong off = (ulong(%s) << 32) | ulong(%s);%s\n", R((int)bits(w, 39, 8)), R(a),
+           neg ? " off = ulong(0) - off;" : "");
+        sp(&c->body, "      ulong sum = ulong(%s) + ulong(uint(off >> %du))%s;\n", base, 32 - scale, x ? " + ulong(cc)" : "");
         if (wcc) sp(&c->body, "      cc = uint(sum >> 32);\n");
         if (d != RZ) { c->reg_used[d] = 1; sp(&c->body, "      r%d = uint(sum);\n", d); }
         sp(&c->body, "    }\n");
@@ -2323,6 +2367,16 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
     if (c->bloom_prefilter) {
         // Pair adjacent texels with linear sampling, weighting each by its coverage in the bright-pass pixel.
         // Evenly spaced taps left uneven weights on the HDR texel grid, making tiny lights pulse during pans.
+        // The area averaged is what the game's one bilinear tap covers at its own resolution: 2x2 of its texels (the
+        // tap sits on the corner between them), so at 1.6x 3.2x3.2 of ours. Averaging the bright-pass pixel's whole
+        // footprint (16x16 game texels), as before, fed every small bright detail into the glow - the lens flare's
+        // dotted ghosts, sand sparkles, the sun's edge: a wide halo and square glow blocks that the Switch (and an
+        // emulator at 3x) don't have. ODYSSEY_BLOOM_TAP=<game texels> (tests; 0 = the whole footprint, as before).
+        {
+            const char *e = getenv("ODYSSEY_BLOOM_TAP");
+            float tap = e ? (float)atof(e) : 2.0f;
+            sp(&s, "const float BLOOM_TAP = %.3f;\n", tap);
+        }
         sp(&s, "vec2 bloomPair(float p, float lo, float hi) {\n"
                "    float a = clamp(min(hi, p + 1.0) - max(lo, p), 0.0, 1.0);\n"
                "    float b = clamp(min(hi, p + 2.0) - max(lo, p + 1.0), 0.0, 1.0);\n"
@@ -2333,6 +2387,7 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
                "    vec2 size = vec2(textureSize(src, int(lod)));\n"
                "    vec2 footprint = fwidth(uv) * size;\n"
                "    if (any(lessThanEqual(footprint, vec2(0.0)))) return textureLod(src, uv, lod);\n"
+               "    if (BLOOM_TAP > 0.0) footprint = min(footprint, BLOOM_TAP * scale);\n"
                "    vec2 lo = uv * size - 0.5 * footprint, hi = lo + footprint;\n"
                "    ivec2 first = ivec2(floor(lo)), end = ivec2(ceil(hi));\n"
                "    vec4 color = vec4(0.0);\n"
@@ -2346,15 +2401,82 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
                "    return color / (footprint.x * footprint.y);\n"
                "}\n");
     }
+    if (c->soft_shadow) {
+        // Shadow edges Soft: one shadow-map compare becomes the average of 8 (each itself the hardware's 2x2 compare)
+        // on a disc 4 game texels across - times the map's own enlargement (Shadow quality: rs.x), so the softness
+        // is the same in the world at every quality - turned per pixel to break up the pattern. Edges fade over a
+        // few texels instead of stepping.
+        {   // ODYSSEY_SOFT_RADIUS=<game texels> (tests): the disc's radius
+            const char *e = getenv("ODYSSEY_SOFT_RADIUS");
+            sp(&s, "const float SOFT_R = %.3f;\n", e ? (float)atof(e) : 2.0f);
+        }
+        // Isotropic 8-tap Vogel spiral disc (even 4-quadrant coverage, eliminates directional shadow shimmer, #203)
+        sp(&s, "const vec2 SOFT_DISC[8] = vec2[8](vec2( 0.250,  0.000), vec2(-0.319,  0.292), vec2( 0.049, -0.557),\n"
+               "    vec2( 0.431,  0.499), vec2(-0.742, -0.130), vec2( 0.654, -0.509), vec2(-0.228,  0.872), vec2(-0.483, -0.841));\n"
+               "float softRot() { return fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))) * 6.2831853; }\n"
+               "float softShadow(sampler2DShadow src, vec3 p, vec4 rs) {\n"
+               "    vec2 texel = 1.0 / vec2(textureSize(src, 0));\n"
+               "    float r = SOFT_R * max(rs.x, 1.0), a = softRot(), cs = cos(a), sn = sin(a);\n"
+               "    float sum = 0.0;\n"
+               "    for (int i = 0; i < 8; i++) {\n"
+               "        vec2 o = SOFT_DISC[i];\n"
+               "        o = vec2(o.x * cs - o.y * sn, o.x * sn + o.y * cs) * r * texel;\n"
+               "        sum += texture(src, vec3(p.xy + o, p.z));\n"
+               "    }\n"
+               "    return sum * 0.125;\n"
+               "}\n"
+               "float softShadowA(sampler2DArrayShadow src, vec4 p, vec4 rs) {\n"
+               "    vec2 texel = 1.0 / vec2(textureSize(src, 0).xy);\n"
+               "    float r = SOFT_R * max(rs.x, 1.0), a = softRot(), cs = cos(a), sn = sin(a);\n"
+               "    float sum = 0.0;\n"
+               "    for (int i = 0; i < 8; i++) {\n"
+               "        vec2 o = SOFT_DISC[i];\n"
+               "        o = vec2(o.x * cs - o.y * sn, o.x * sn + o.y * cs) * r * texel;\n"
+               "        sum += texture(src, vec4(p.xy + o, p.z, p.w));\n"
+               "    }\n"
+               "    return sum * 0.125;\n"
+               "}\n");
+    }
+    if (c->glow_chain) {
+        // (#102) The glow chain drawn larger than the game's: a read of a texture rs.xy times the game's size covers
+        // the area of one game texel - a box rs wide around the point, at the level asked for, from bilinear taps on
+        // texel pairs - instead of one bilinear tap, whose spacing was the game's texels: its blur keeps its shape and
+        // reach, now computed per output pixel. rs <= 1 (not enlarged): one tap as the game's.
+        sp(&s, "vec2 glowPair(float p, float lo, float hi) {\n"
+               "    float a = clamp(min(hi, p + 1.0) - max(lo, p), 0.0, 1.0);\n"
+               "    float b = clamp(min(hi, p + 2.0) - max(lo, p + 1.0), 0.0, 1.0);\n"
+               "    return vec2(p + 0.5 + b / max(a + b, 1e-6), a + b);\n"
+               "}\n"
+               "vec4 glowTap(sampler2D src, vec2 uv, float lod, vec4 rs) {\n"
+               "    vec2 k = rs.xy;\n"
+               "    if (all(lessThanEqual(k, vec2(1.01)))) return textureLod(src, uv, lod);\n"
+               "    vec2 size = vec2(textureSize(src, int(lod)));\n"
+               "    vec2 lo = uv * size - 0.5 * k, hi = lo + k;\n"
+               "    ivec2 first = ivec2(floor(lo)), end = ivec2(ceil(hi));\n"
+               "    vec4 color = vec4(0.0);\n"
+               "    float wsum = 0.0;\n"
+               "    for (int y = first.y; y < end.y; y += 2) {\n"
+               "        vec2 ty = glowPair(float(y), lo.y, hi.y);\n"
+               "        for (int x = first.x; x < end.x; x += 2) {\n"
+               "            vec2 tx = glowPair(float(x), lo.x, hi.x);\n"
+               "            float w = tx.y * ty.y;\n"
+               "            if (w > 0.0) { color += textureLod(src, vec2(tx.x, ty.x) / size, lod) * w; wsum += w; }\n"
+               "        }\n"
+               "    }\n"
+               "    return wsum > 0.0 ? color / wsum : textureLod(src, uv, lod);\n"
+               "}\n");
+    }
     if (c->bloom_smooth) {
-        // Bloom quality High (settings bloom_quality: rscale[slot].z = 1): the composite enlarges the game's glow
-        // images (400x225 and smaller, whatever the screen's size) with a cubic B-spline - four bilinear taps -
-        // instead of one bilinear tap, whose steps showed as blocks around bright sky (#102). The screen-sized scene
-        // input is read as before; at Switch quality (z = 0) both are read as the game does.
+        // The HDR composite's inputs, as the draw steers each one (exec.c draw_, rscale[slot].z): 0 read as the game
+        // reads it (the scene, its blurred copy, the exposure, a lens texture), 1 the glow image enlarged with a cubic
+        // B-spline - four bilinear taps - instead of one bilinear tap, whose steps showed as blocks around bright sky
+        // (Bloom quality High, #102), 2 the glow left out (Bloom quality Off). The game has a dozen versions of this
+        // shader (kingdoms, the camera turning), the glow at any of their inputs: the draw finds it by its size.
         sp(&s, "vec4 bloomUp(sampler2D src, vec2 uv, float lod, vec4 rs) {\n"
                "    vec2 size = vec2(textureSize(src, int(lod)));\n"
-               "    if (rs.z < 0.5 || size.x > 480.0) return textureLod(src, uv, lod);\n"
-               "    if (rs.z > 1.5) return vec4(0.0);\n"  // (z = 2, tests: the glow left out - what is glow and what isn't)
+               "    float q = rs.z;\n"
+               "    if (q < 0.5 || size.x > 480.0) return textureLod(src, uv, lod);\n"
+               "    if (q > 1.5) return vec4(0.0);\n"  // (z = 2, tests: the glow left out - what is glow and what isn't)
                "    vec2 p = uv * size - 0.5, i = floor(p), f = p - i, f2 = f * f, f3 = f2 * f;\n"
                "    vec2 w0 = (1.0 - 3.0 * f + 3.0 * f2 - f3) / 6.0, w1 = (4.0 - 6.0 * f2 + 3.0 * f3) / 6.0;\n"
                "    vec2 w2 = (1.0 + 3.0 * f + 3.0 * f2 - 3.0 * f3) / 6.0, w3 = f3 / 6.0;\n"
@@ -2363,6 +2485,83 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
                "    return g0.y * (g0.x * textureLod(src, a, lod) + g1.x * textureLod(src, vec2(b.x, a.y), lod)) +\n"
                "           g1.y * (g0.x * textureLod(src, vec2(a.x, b.y), lod) + g1.x * textureLod(src, b, lod));\n"
                "}\n");
+    }
+    if (c->hud_smooth) {
+        // HUD quality High (settings hud_quality; the draws of the game's layouts get this variant: key->hud_filter,
+        // rscale[slot].z = the strength). The HUD's pictures and font glyphs are made for 720 lines; on a larger screen
+        // one bilinear tap enlarges them: soft, with a wobble along curves. Here an enlarged texture (under 0.8 texels a
+        // pixel) is read in two steps:
+        //  1. where the edge is: the 4x4 texels around the point as a cubic B-spline (smooth first and second
+        //     derivatives; colour times alpha, and alpha). The edge's direction n is the main axis of the channels'
+        //     gradients; along it, -g''/g' x the blur's variance is how far the point is from the middle of the edge.
+        //  2. the texture is read with a Catmull-Rom cubic (kept between the four nearest texels: no ringing) at a
+        //     point moved away from the middle of the edge by (scale - 1) x strength x that distance (at most 1.5 x: a
+        //     glyph drawn very large got lumpy beyond): the edge becomes as many times narrower, along a smooth line -
+        //     no steps. The move fades out far from the middle
+        //     (x / (1 + (x / 0.8)^2): the middle of a thin stroke, where the estimate is no distance at all) and on
+        //     weak gradients (shading, noise).
+        // Not enlarged, a scaled render target or strength 0: the game's own single tap.
+        //  The colours are weighted by their alpha in both steps (a transparent texel's colour - often black - would
+        //  otherwise show as a dark rim once the edge is narrow); where alpha is near 0 all around, they are read as is.
+        // Not enlarged, a scaled render target or strength 0: the game's own single tap. The font's glyph sheets are
+        // 2D array textures: hudSampleA, the same on one layer.
+        static const char *const body =
+            "    if (rs.z <= 0.0 || rs.x != 1.0 || rs.y != 1.0) return plain;\n"
+            "    vec2 size = vec2(textureSize(src, 0).xy), du = dFdx(uv) * size, dv = dFdy(uv) * size;\n"
+            "    float m = max(length(vec2(du.x, dv.x)), length(vec2(du.y, dv.y)));\n"  // (texels a pixel)
+            "    if (!(m < 0.8) || m < 0.02) return plain;\n"
+            "    vec2 p = uv * size - 0.5, i = floor(p), f = p - i, f2 = f * f, f3 = f2 * f;\n"
+            "    vec4 t[16];\n"
+            "    for (int y = 0; y < 4; y++) for (int x = 0; x < 4; x++)\n"
+            "        t[y * 4 + x] = HUDTEX((i + vec2(float(x) - 0.5, float(y) - 0.5)) / size);\n"
+            "    vec2 w[4], d[4], h[4];\n"  // (the B-spline's weights, their first and second derivatives)
+            "    w[0] = (1.0 - 3.0 * f + 3.0 * f2 - f3) / 6.0; w[1] = (4.0 - 6.0 * f2 + 3.0 * f3) / 6.0;\n"
+            "    w[2] = (1.0 + 3.0 * f + 3.0 * f2 - 3.0 * f3) / 6.0; w[3] = f3 / 6.0;\n"
+            "    d[0] = -0.5 * (1.0 - f) * (1.0 - f); d[1] = 1.5 * f2 - 2.0 * f; d[2] = -1.5 * f2 + f + 0.5; d[3] = 0.5 * f2;\n"
+            "    h[0] = 1.0 - f; h[1] = 3.0 * f - 2.0; h[2] = 1.0 - 3.0 * f; h[3] = f;\n"
+            "    vec4 gx = vec4(0.0), gy = vec4(0.0), hxx = vec4(0.0), hxy = vec4(0.0), hyy = vec4(0.0);\n"
+            "    for (int y = 0; y < 4; y++) for (int x = 0; x < 4; x++) {\n"
+            "        vec4 q = t[y * 4 + x];\n"
+            "        q.rgb *= q.a;\n"
+            "        gx += q * (d[x].x * w[y].y); gy += q * (w[x].x * d[y].y);\n"
+            "        hxx += q * (h[x].x * w[y].y); hxy += q * (d[x].x * d[y].y); hyy += q * (w[x].x * h[y].y);\n"
+            "    }\n"
+            "    float a = dot(gx, gx), b = dot(gx, gy), c = dot(gy, gy), r = sqrt((a - c) * (a - c) + 4.0 * b * b);\n"
+            "    vec2 v = a >= c ? vec2(a - c + r, 2.0 * b) : vec2(2.0 * b, c - a + r);\n"
+            "    float vl = length(v);\n"
+            "    if (vl < 1e-9) return hudCR(t, f);\n"
+            "    vec2 n = v / vl;\n"
+            "    vec4 gn = gx * n.x + gy * n.y, hn = hxx * (n.x * n.x) + hxy * (2.0 * n.x * n.y) + hyy * (n.y * n.y);\n"
+            "    float den = dot(gn, gn), x = -0.5 * dot(gn, hn) / (den + 1e-6);\n"
+            "    float mv = min((1.0 / m - 1.0) * rs.z, 1.5) * x * smoothstep(0.02, 0.10, sqrt(den)) / (1.0 + x * x * 1.5625);\n"
+            "    if (abs(mv) < 0.004) return hudCR(t, f);\n"
+            "    p += n * mv; i = floor(p); f = p - i;\n"
+            "    for (int y = 0; y < 4; y++) for (int x = 0; x < 4; x++)\n"
+            "        t[y * 4 + x] = HUDTEX((i + vec2(float(x) - 0.5, float(y) - 0.5)) / size);\n"
+            "    return hudCR(t, f);\n"
+            "}\n"
+            "#undef HUDTEX\n";
+        sp(&s, "vec4 hudCR(vec4 t[16], vec2 f) {\n"
+               "    vec2 f2 = f * f, f3 = f2 * f, w[4];\n"
+               "    w[0] = (-f3 + 2.0 * f2 - f) * 0.5; w[1] = (3.0 * f3 - 5.0 * f2 + 2.0) * 0.5;\n"
+               "    w[2] = (-3.0 * f3 + 4.0 * f2 + f) * 0.5; w[3] = (f3 - f2) * 0.5;\n"
+               "    vec4 acc = vec4(0.0), pm = vec4(0.0);\n"
+               "    for (int y = 0; y < 4; y++) for (int x = 0; x < 4; x++) {\n"
+               "        vec4 q = t[y * 4 + x] * (w[x].x * w[y].y);\n"
+               "        acc += q; pm += vec4(q.rgb * t[y * 4 + x].a, 0.0);\n"
+               "    }\n"
+               "    vec4 lo = min(min(t[5], t[6]), min(t[9], t[10])), hi = max(max(t[5], t[6]), max(t[9], t[10]));\n"
+               "    acc = clamp(acc, lo, hi);\n"
+               "    if (acc.a > 0.004) acc.rgb = mix(acc.rgb, clamp(pm.rgb / acc.a, lo.rgb, hi.rgb), smoothstep(0.004, 0.1, acc.a));\n"
+               "    return acc;\n"
+               "}\n");
+        sp(&s, "#define HUDTEX(c) textureLod(src, c, 0.0)\n"
+               "vec4 hudSample(sampler2D src, vec2 uv, vec4 rs) {\n"
+               "    vec4 plain = texture(src, uv);\n%s", body);
+        sp(&s, "#define HUDTEX(c) textureLod(src, vec3(c, uvl.z), 0.0)\n"
+               "vec4 hudSampleA(sampler2DArray src, vec3 uvl, vec4 rs) {\n"
+               "    vec2 uv = uvl.xy;\n"
+               "    vec4 plain = texture(src, uvl);\n%s", body);
     }
     if (c->far_smooth) {
         // The distant view (the panorama behind every kingdom, e.g. the Lost Kingdom's sunset horizon): an RGBA8 image
@@ -2410,6 +2609,10 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
     if (tint) {
         sp(&s, "layout(std140, set = %d, binding = 19) uniform Tint { vec4 ltint[2]; };\n", set);
         info->uses_tint = true;
+    }
+    if (c->comp_hdr) {  // (comp_main's settings: exec.c stage_set, HDRC_BUFFER_INDEX, comp_hdr_params)
+        sp(&s, "layout(std140, set = %d, binding = %d) uniform HdrC { vec4 hdrc[5]; };\n", set, HDRC_BUFFER_INDEX);
+        sp(&s, "float hk_[8] = float[8](1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f);\n");
     }
     for (int i = 0; i < info->ntex; i++) {
         ShaderTexture *t = &info->tex[i];
@@ -2480,7 +2683,15 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
         sp(&s, "layout(local_size_x_id = 0, local_size_y_id = 1, local_size_z_id = 2) in;\n");
         if (c->uses_shared) sp(&s, "shared uint smem[%d];\n", SMEM_WORDS);
     }
-    sp(&s, "void main() {\n");
+    if (c->comp_hdr && stage == STAGE_FRAGMENT) {  // (its outputs as parameters: they shadow the stage outputs)
+        sp(&s, "void comp_(");
+        bool first = true;
+        for (int rt = 0; rt < 8; rt++)
+            if ((c->omap_target >> (rt * 4)) & 0xF) sp(&s, "%sout vec4 c%d", first ? "" : ", ", rt), first = false;
+        sp(&s, ") {\n");
+    } else {
+        sp(&s, "void main() {\n");
+    }
     if (stage == STAGE_VERTEX) {
         sp(&s, "  gl_Position = vec4(0, 0, 0, 1);\n");
         for (int i = 0; i < 32; i++)
@@ -2557,7 +2768,7 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
             if (!m) continue;
             int kind = key ? key->rt_kind[rt] : 0;
             const char *cv = kind == 1 ? "int" : kind == 2 ? "uint" : "";
-            if (kind == 3) kind = 0;  // (float, dithered below)
+            if (kind == 3 || kind == 4) kind = 0;  // (float: dithered / HDR-encoded below)
             // ODYSSEY_FS_SOLID=1 (debug): every float output magenta, to see what is rasterized;
             // =<program address in hex> (as in the [draw] log's fs=): only that fragment program
             static long long solid = -1;
@@ -2586,6 +2797,14 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
         // step of the encoded value (triangular noise from two interleaved-gradient-noise values, fixed per pixel), so
         // smooth gradients don't round into visible steps ("banding"; vulkan/textures.c, exec.c draw_). Pure black and
         // white stay as they are.
+        // rt_kind 4: the window texture in half floats for HDR output (vulkan/textures.c hdr_window): sRGB-encoded as the
+        // 8-bit target would hold it, but the highlights the HDR composite keeps above 1 stay (present.frag decodes them)
+        for (int rt = 0; rt < 8; rt++) {
+            if (!key || key->rt_kind[rt] != 4 || !((c->omap_target >> (rt * 4)) & 0x7)) continue;
+            sp(&s, "  { vec3 hl = max(c%d.rgb, vec3(0.0f));\n"
+                   "    c%d.rgb = mix(hl * 12.92f, 1.055f * pow(hl, vec3(1.0f / 2.4f)) - 0.055f, step(vec3(0.0031308f), hl)); }\n",
+               rt, rt);
+        }
         for (int rt = 0; rt < 8; rt++) {
             if (!key || key->rt_kind[rt] != 3 || !((c->omap_target >> (rt * 4)) & 0x7)) continue;
             sp(&s, "  { vec2 dp = gl_FragCoord.xy;\n"
@@ -2603,12 +2822,88 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
         }
     }
     sp(&s, "}\n");
+    if (c->comp_hdr && stage == STAGE_FRAGMENT) comp_main(&s, c->omap_target);
     info->msl = s.buf;
     info->attr_mask = c->in_attr_mask;
     info->out_mask = stage == STAGE_FRAGMENT ? c->omap_target : c->out_attr_mask;
     free(c->body.buf);
     free(c);
     return info;
+}
+
+// Native HDR and scene grading in the game's HDR composite (exec.c draw_ recognises it: key->glow_comp). The game
+// tone-maps its scene there - an exponential or a two-part rational curve per kingdom, some with a 3D grading map, an
+// overlay mixed after - into the picture's 0..1. Its code is kept whole as comp_ and run up to four times on the
+// same pixel, its scene and glow inputs (hk_, exec.c comp_hdr_inputs) at another exposure:
+//   y   = comp_(x)          the game's own result (exposure: hdrc[0].w)
+//   z   = comp_(0)          its black / overlay level
+//   q4  = comp_(x / 4), q16 = comp_(x / 16): the same pixel lower on the curve, graded as the game grades it
+// The pixel's light before the curve flattened it is read where the curve is near straight - its middle, not its toe
+// (the filmic variants rise slowly near black: read there, the light came out too low and no highlight was kept):
+// z + 4 (q4 - z) while q4 is still in the middle (luminance below 0.35), else z + 16 (q16 - z), blended between, and
+// the game's own y while that is (below 0.35). Below the knee (Y < 0.5) the picture stays the game's; above it the
+// luminance follows that light, rolling off to the display's peak
+// (P = peak / game white), with the game's hue; highlight saturation and blowout steer the colour of what is
+// restored. The grading sliders then act on the scene alone (the HUD is drawn after this pass). Values are in units
+// of the game's white, scaled by game / UI white (hdrc[0].z) so the HUD's white lands at UI brightness.
+// hdrc[0] = mode (0: the game's result, one run), P, scene scale, exposure; hdrc[1] / hdrc[4] = each input's kind (0
+// as read, 1 scene light, 2 glow); hdrc[2] = highlights, shadows, contrast exponents, saturation; hdrc[3] =
+// highlight saturation, blowout, flare, bloom gain.
+static void comp_main(Str *s, uint32_t omap) {
+    sp(s, "void hk_set(float k) {\n"
+          "  for (int i = 0; i < 8; i++) {\n"
+          "    float kind = i < 4 ? hdrc[1][i] : hdrc[4][i - 4];\n"
+          "    hk_[i] = kind > 1.5f ? k * hdrc[3].w : kind > 0.5f ? k : 1.0f;\n"
+          "  }\n"
+          "}\n"
+          "void main() {\n"
+          "  vec4 a[8], z[8], q[8], u[8];\n");
+    char args[4][160] = {"", "", "", ""};
+    const char *nm[4] = {"a", "z", "q", "u"};
+    for (int v = 0; v < 4; v++) {
+        bool first = true;
+        for (int rt = 0; rt < 8; rt++)
+            if ((omap >> (rt * 4)) & 0xF) {
+                size_t l = strlen(args[v]);
+                snprintf(args[v] + l, sizeof args[v] - l, "%s%s[%d]", first ? "" : ", ", nm[v], rt);
+                first = false;
+            }
+    }
+    sp(s, "  hk_set(hdrc[0].w);\n  comp_(%s);\n", args[0]);
+    for (int rt = 1; rt < 8; rt++)
+        if ((omap >> (rt * 4)) & 0xF) sp(s, "  c%d = a[%d];\n", rt, rt);
+    sp(s, "  if (hdrc[0].x < 0.5f) { c0 = a[0]; return; }\n"
+          "  hk_set(0.0f);\n  comp_(%s);\n"
+          "  hk_set(hdrc[0].w / 4.0f);\n  comp_(%s);\n"
+          "  hk_set(hdrc[0].w / 16.0f);\n  comp_(%s);\n", args[1], args[2], args[3]);
+    sp(s, "  const vec3 W = vec3(0.2126f, 0.7152f, 0.0722f);\n"
+          "  vec3 y = max(a[0].rgb, vec3(0.0f)), f0 = max(z[0].rgb, vec3(0.0f));\n"
+          "  vec3 l4 = max(f0 + (q[0].rgb - f0) * 4.0f, vec3(0.0f)), l16 = max(f0 + (u[0].rgb - f0) * 16.0f, vec3(0.0f));\n"
+          "  float m1 = smoothstep(0.25f, 0.35f, dot(y, W)), m4 = smoothstep(0.25f, 0.35f, dot(q[0].rgb, W));\n"
+          "  vec3 lin = mix(y, mix(l4, l16, m4), m1);\n"
+          "  float Y = dot(y, W), L = max(dot(lin, W), Y), P = hdrc[0].y;\n"
+          "  vec3 o = y;\n"
+          "  if (P > 1.001f && Y > 1e-6f) {\n"
+          "    const float K = 0.5f;\n"
+          "    float roll = L <= K ? L : K + (P - K) * (1.0f - exp(-(L - K) / (P - K)));\n"
+          "    float w = smoothstep(K, 1.0f, Y);\n"
+          "    float T = Y + w * max(roll - Y, 0.0f);\n"
+          "    vec3 cv = y / Y, cl = lin / max(L, 1e-6f);\n"
+          "    float hs = hdrc[3].x;\n"
+          "    vec3 cc = hs >= 0.5f ? mix(cv, cl, (hs - 0.5f) * 2.0f * w) : mix(cv, vec3(1.0f), (0.5f - hs) * 2.0f * w);\n"
+          "    o = cc * (T / max(dot(cc, W), 1e-6f));\n"
+          "    if (hdrc[3].y > 0.0f) o = mix(o, vec3(dot(o, W)), hdrc[3].y * smoothstep(1.0f, P, T));\n"
+          "  }\n"
+          "  float Yo = dot(o, W);\n"
+          "  if (Yo > 1e-6f) {\n"
+          "    float Yc = 0.18f * pow(Yo / 0.18f, hdrc[2].z);\n"
+          "    Yc = Yc < 0.18f ? 0.18f * pow(Yc / 0.18f, hdrc[2].y) : 0.18f * pow(Yc / 0.18f, hdrc[2].x);\n"
+          "    if (hdrc[3].z > 0.0f) Yc = Yc * Yc / (Yc + hdrc[3].z);\n"
+          "    o *= Yc / Yo;\n"
+          "    o = max(mix(vec3(dot(o, W)), o, hdrc[2].w), vec3(0.0f));\n"
+          "  }\n"
+          "  c0 = vec4(o * hdrc[0].z, a[0].a);\n"
+          "}\n");
 }
 
 ShaderInfo *maxwell_translate(const uint8_t *blob, size_t max_size, int stage, const ShaderKey *key) {
@@ -2637,9 +2932,24 @@ ShaderInfo *maxwell_translate(const uint8_t *blob, size_t max_size, int stage, c
             size_t ext = maxwell_code_extent(blob, max_size, stage);
             uint64_t hash = 1469598103934665603ull;
             for (size_t i = 0x30; i < ext; i++) hash = (hash ^ blob[i]) * 1099511628211ull;
-            c->bloom_smooth = hash == 0xf42bcd0d74bc1d0eull || hash == 0x025c57bc1bfe1339ull;  // 1.4.1, 1.0.0
+            // (the composite itself is found by the draw, key->glow_comp: by its hash only 2 of its dozen versions were)
+            c->bloom_smooth = key->glow_comp;
+            c->glow_chain = key->glow_chain && !key->glow_comp;
+            c->soft_shadow = key->soft_shadow != 0;
+            {   // ODYSSEY_HDR_COMP=0 (tests): the composite as before, without the HDR / grading main
+                static int on = -1;
+                if (on < 0) { const char *e = getenv("ODYSSEY_HDR_COMP"); on = !e || atoi(e) != 0; }
+                c->comp_hdr = key->glow_comp && on;
+            }
+            {   // ODYSSEY_LOG_FS_HASH=1 (finding a shader for a flag like these): each fragment shader's hash and size
+                static int lg = -1;
+                if (lg < 0) lg = getenv("ODYSSEY_LOG_FS_HASH") != NULL;
+                if (lg) fprintf(stderr, "[fs-hash] %016llx extent 0x%zx first %08x %08x\n", (unsigned long long)hash, ext,
+                                *(const uint32_t *)(blob + 0x80), *(const uint32_t *)(blob + 0x84));
+            }
             c->far_smooth = hash == 0x5e59c94e801f4d6cull;  // the distant view's G-buffer shader: 1.4.1
         }
+        c->hud_smooth = c->glsl && key->hud_filter;
         c->omap_target = *(const uint32_t *)(sph + 0x48);
         c->omap_depth = (*(const uint32_t *)(sph + 0x4C) >> 1) & 1;
         // ImapGenericVector (SPH bytes 0x18..0x37, one per input, 2 bits per component: 1 constant, 2 perspective,
@@ -2809,6 +3119,7 @@ ShaderInfo *maxwell_translate(const uint8_t *blob, size_t max_size, int stage, c
             const char *interp = (c->flat_mask & (1u << i)) ? " [[flat]]" : (c->noperspective_mask & (1u << i)) ? " [[center_no_perspective]]" : "";
             sp(&s, "  float4 v%d [[user(locn%d)]]%s;\n", i, i, interp);
         }
+        if (c->uses_point_coord) sp(&s, "  float2 point_coord [[point_coord]];\n");
         sp(&s, "};\n");
         sp(&s, "struct FOut {\n");
         for (int rt = 0; rt < 8; rt++) {
@@ -2952,8 +3263,17 @@ size_t maxwell_code_extent(const uint8_t *blob, size_t max_size, int stage) {
 }
 
 // Changes with every build of the translator (its output may change): saved translations of another build aren't used
+// What the game's saved translations (nvn/vulkan/exec.c tcache) and setup's are labelled with: the Makefile's hash of
+// the translator's sources (PREP_ID, also setup's identity: device.c prep_identity). It was this file's build date and
+// time: every release (a fresh build) made players' saved translations look stale while setup, going by PREP_ID, was not
+// due - the first kingdom loaded after an update translated ~2,800 shaders while playing (the owner, 2026-11-20).
+// A build without it (no Makefile): its date and time, as before.
 uint64_t maxwell_translator_stamp(void) {
+#ifdef TRANSLATOR_ID
+    static const char stamp[] = TRANSLATOR_ID;
+#else
     static const char stamp[] = __DATE__ " " __TIME__;
+#endif
     uint64_t h = 1469598103934665603ull ^ (sizeof(ShaderInfo) << 16 ^ sizeof(ShaderKey));
     for (const char *s = stamp; *s; s++) h = (h ^ (uint8_t)*s) * 1099511628211ull;
     return h;

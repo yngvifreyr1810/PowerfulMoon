@@ -18,7 +18,7 @@ extern "C" {
 static void cell(int dev, int slot, int fam, int cap_dev, int cap_slot, int ms_left) {
     char lbl[96];
     bool waiting = cap_dev == dev && cap_slot == slot;
-    if (waiting) snprintf(lbl, sizeof lbl, "Press %s...  %d##%d_%d", dev == BIND_DEV_PAD ? "a button (or a key)" : "a key or mouse button",
+    if (waiting) snprintf(lbl, sizeof lbl, "%s  %d##%d_%d", tr(dev == BIND_DEV_PAD ? "Press a button (or a key)..." : "Press a key or mouse button..."),
                           (ms_left + 999) / 1000, dev, slot);
     else snprintf(lbl, sizeof lbl, "%s##%d_%d", dev == BIND_DEV_PAD ? bind_pad_label(g_bind_pad[slot], fam) :
                                                  bind_key_label(g_bind_key[slot]), dev, slot);
@@ -29,7 +29,7 @@ static void cell(int dev, int slot, int fam, int cap_dev, int cap_slot, int ms_l
     bool dup = false;
     for (int i = 0; i < n; i++) dup |= i != slot && t[i] == t[slot] && t[slot] > (dev == BIND_DEV_PAD ? -1 : 0);
     if (waiting) { ImGui::PushStyleColor(ImGuiCol_Button, kAccentDeepV); pushed++; }
-    else if (dup) { ImGui::PushStyleColor(ImGuiCol_Button, kWarnV); pushed++; }
+    else if (dup) { ImGui::PushStyleColor(ImGuiCol_Button, kRestartBgV); pushed++; }
     if (!bind_is_default_slot(dev, slot)) { ImGui::PushStyleColor(ImGuiCol_Text, kAccentSoftV); pushed++; }
     if (ImGui::Button(lbl, ImVec2(-FLT_MIN, 0))) {
         if (waiting) bind_capture_cancel();
@@ -37,6 +37,67 @@ static void cell(int dev, int slot, int fam, int cap_dev, int cap_slot, int ms_l
     }
     ImGui::PopStyleColor(pushed);
     if (waiting && !ImGui::IsItemVisible()) ImGui::SetScrollHereY(0.5f);  // (a capture started by a test hook)
+}
+
+// The extra actions (shake, spin throw, screenshot): a controller button and a key each, "click, then press" as above
+// (Delete / Backspace clears one). Their buttons and keys no longer also press the game button they're bound to.
+extern "C" void controls_actions_draw(void) {
+    int fam = bind_label_family();
+    int cd, cs, ms;
+    bind_capture_active(&cd, &cs, &ms);
+    static int seen_serial = -1;
+    static char msg[160];
+    int rdev, rslot, rother, serial;
+    int kind = bind_last_result(&rdev, &rslot, &rother, &serial);
+    if (seen_serial < 0) seen_serial = serial;
+    if (serial != seen_serial) {
+        seen_serial = serial;
+        if (rdev >= BIND_DEV_ACT_PAD && rslot >= 0) {
+            int pv = *bind_action_pad(rslot), kv = *bind_action_key(rslot);
+            const char *now = rdev == BIND_DEV_ACT_PAD ? (pv >= 0 ? bind_pad_label(pv, fam) : tr("None")) : (kv > 0 ? bind_key_label(kv) : tr("None"));
+            if (kind == 1) snprintf(msg, sizeof msg, tr_fmt("%s is now %s."), tr(bind_action_name(rslot)), now), settings_save();
+            else if (kind == 3) snprintf(msg, sizeof msg, tr_fmt("Cancelled: %s unchanged."), tr(bind_action_name(rslot)));
+            else if (kind == 4) snprintf(msg, sizeof msg, tr_fmt("Nothing pressed: %s unchanged."), tr(bind_action_name(rslot)));
+        }
+    }
+    if (msg[0]) ImGui::TextColored(kAccentSoftV, "%s", msg);
+    if (!ImGui::BeginTable("##actions", 3, ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_PadOuterX)) return;
+    ImGui::TableSetupColumn(tr("Action"), ImGuiTableColumnFlags_WidthStretch, 1.0f);
+    ImGui::TableSetupColumn(tr("Controller"), ImGuiTableColumnFlags_WidthStretch, 1.3f);
+    ImGui::TableSetupColumn(tr("Keyboard"), ImGuiTableColumnFlags_WidthStretch, 1.3f);
+    ImGui::TableHeadersRow();
+    for (int act = 0; act < BIND_ACT_COUNT; act++) {
+        ImGui::TableNextRow();
+        ImGui::TableNextColumn();
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextUnformatted(tr(bind_action_name(act)));
+        for (int dev = BIND_DEV_ACT_PAD; dev <= BIND_DEV_ACT_KEY; dev++) {
+            ImGui::TableNextColumn();
+            bool waiting = cd == dev && cs == act;
+            char lbl[96];
+            int pv = *bind_action_pad(act), kv = *bind_action_key(act);
+            if (waiting) snprintf(lbl, sizeof lbl, "%s  %d##a%d_%d", tr("Press a button or key (Delete clears)..."), (ms + 999) / 1000, dev, act);
+            else snprintf(lbl, sizeof lbl, "%s##a%d_%d", dev == BIND_DEV_ACT_PAD ? (pv >= 0 ? bind_pad_label(pv, fam) : tr("None"))
+                                                                            : (kv > 0 ? bind_key_label(kv) : tr("None")), dev, act);
+            if (waiting) ImGui::PushStyleColor(ImGuiCol_Button, kAccentDeepV);
+            if (ImGui::Button(lbl, ImVec2(-FLT_MIN, 0))) {
+                if (waiting) bind_capture_cancel();
+                else bind_capture_begin(dev, act);
+            }
+            if (waiting) ImGui::PopStyleColor();
+        }
+    }
+    ImGui::EndTable();
+    // An action's controller button stops pressing the game button it is bound to (input.c: bind_action_owns_pad), but
+    // the game's prompts still show that button: say so here (#276: the prompt said Circle, Circle did nothing)
+    for (int act = 0; act < BIND_ACT_COUNT; act++) {
+        int pv = *bind_action_pad(act);
+        if (pv < 0) continue;
+        for (int slot = 0; slot < BIND_PAD_COUNT; slot++)
+            if (g_bind_pad[slot] == pv)
+                ImGui::TextColored(kAccentSoftV, tr_fmt("%s uses %s: on the controller, the game's %s no longer reaches the game."),
+                                   tr(bind_action_name(act)), bind_pad_label(pv, fam), tr(bind_input_name(slot)));
+    }
 }
 
 extern "C" void controls_bindings_draw(float scale) {
@@ -47,14 +108,14 @@ extern "C" void controls_bindings_draw(float scale) {
     SDL_JoystickID *ids = SDL_GetGamepads(&n);
     const char *pad_name = SDL_GetGamepadNameForID(input_primary_id());
     char line[200];
-    if (n > 0) snprintf(line, sizeof line, tr("Controller: %s  (%s button names)"), pad_name ? pad_name : tr("connected"), fam_name[fam % 3]);
-    else snprintf(line, sizeof line, tr("No controller connected  (%s button names shown)"), fam_name[fam % 3]);
+    if (n > 0) snprintf(line, sizeof line, tr_fmt("Controller: %s  (%s button names)"), pad_name ? pad_name : tr("connected"), fam_name[fam % 3]);
+    else snprintf(line, sizeof line, tr_fmt("No controller connected  (%s button names shown)"), fam_name[fam % 3]);
     SDL_free(ids);
     ImGui::TextUnformatted(line);
     {
         uint32_t selected = input_cappy_id();
         const char *name = selected ? SDL_GetGamepadNameForID(selected) : NULL;
-        ImGui::BeginDisabled(!input_primary_id());
+        ImGui::BeginDisabled(n == 0 && !selected);
         ImGui::AlignTextToFramePadding();
         ImGui::TextUnformatted(tr("Cappy controller"));
         ImGui::SameLine(ImGui::GetContentRegionAvail().x * 0.45f);
@@ -63,20 +124,23 @@ extern "C" void controls_bindings_draw(float scale) {
             if (ImGui::Selectable(tr("Not assigned"), !selected)) input_cappy_assign(0);
             int count = 0;
             SDL_JoystickID *pads = SDL_GetGamepads(&count);
-            for (int i = 0; i < count; i++) {
-                if (pads[i] == input_primary_id()) continue;
+            for (int i = 0; i < count; i++) {  // (Mario's own too: Mario then plays on the keyboard - #286)
                 const char *label = SDL_GetGamepadNameForID(pads[i]);
                 char item[256];
-                snprintf(item, sizeof item, "%s##cappy-%u", label ? label : "Controller", pads[i]);
+                if (pads[i] == input_primary_id())
+                    snprintf(item, sizeof item, "%s  (%s)##cappy-%u", label ? label : "Controller",
+                             tr("Mario's now: Mario moves to the keyboard"), pads[i]);
+                else snprintf(item, sizeof item, "%s##cappy-%u", label ? label : "Controller", pads[i]);
                 if (ImGui::Selectable(item, pads[i] == selected)) input_cappy_assign(pads[i]);
             }
             SDL_free(pads);
             ImGui::EndCombo();
         }
         ImGui::EndDisabled();
-        ImGui::TextWrapped("%s", tr("Assign a second controller here, then choose Two Players in the game's pause menu. "
-                                   "Mario keeps the current controller and keyboard. Cappy uses this controller's buttons "
-                                   "and sticks; secondary motion controls are not available yet. Assignment lasts for this session."));
+        ImGui::TextWrapped("%s", tr("Choose Two Players in the game's title or pause menu: a second controller becomes Cappy's by itself, and so does "
+                                   "the only controller while Mario plays on the keyboard. Or pick Cappy's controller here. While Cappy sits on Mario's "
+                                   "head, his jump button makes Mario jump; his throw button sends him flying. Cappy has no motion controls yet. The "
+                                   "choice lasts for this session."));
     }
     ImGui::PushTextWrapPos(0);
     ImGui::TextDisabled("%s", tr("Select a binding, then press the new button, key, mouse button or wheel. Esc (or 5 seconds) cancels. A button "
@@ -91,16 +155,16 @@ extern "C" void controls_bindings_draw(float scale) {
     int rdev, rslot, rother, serial;
     int kind = bind_last_result(&rdev, &rslot, &rother, &serial);
     if (seen_serial < 0) seen_serial = serial;
-    if (serial != seen_serial) {
+    if (serial != seen_serial && rdev < BIND_DEV_ACT_PAD) {  // (the extra actions' results: controls_actions_draw)
         seen_serial = serial;
         const char *now = rslot < 0 ? "" : rdev == BIND_DEV_PAD ? bind_pad_label(g_bind_pad[rslot], fam) : bind_key_label(g_bind_key[rslot]);
         if (kind == 5) snprintf(msg, sizeof msg, "%s", tr(rdev == BIND_DEV_PAD ? "Controller bindings reset to the defaults." : "Keyboard bindings reset to the defaults."));
-        else if (kind == 1) snprintf(msg, sizeof msg, tr("%s is now %s."), bind_input_name(rslot), now);
+        else if (kind == 1) snprintf(msg, sizeof msg, tr_fmt("%s is now %s."), bind_input_name(rslot), now);
         else if (kind == 2)
-            snprintf(msg, sizeof msg, tr("%s is now %s; %s moved to %s (swapped)."), bind_input_name(rslot), now,
+            snprintf(msg, sizeof msg, tr_fmt("%s is now %s; %s moved to %s (swapped)."), bind_input_name(rslot), now,
                      bind_input_name(rother), rdev == BIND_DEV_PAD ? bind_pad_label(g_bind_pad[rother], fam) : bind_key_label(g_bind_key[rother]));
-        else if (kind == 3) snprintf(msg, sizeof msg, tr("Cancelled: %s unchanged."), bind_input_name(rslot));
-        else if (kind == 4) snprintf(msg, sizeof msg, tr("Nothing pressed: %s unchanged."), bind_input_name(rslot));
+        else if (kind == 3) snprintf(msg, sizeof msg, tr_fmt("Cancelled: %s unchanged."), bind_input_name(rslot));
+        else if (kind == 4) snprintf(msg, sizeof msg, tr_fmt("Nothing pressed: %s unchanged."), bind_input_name(rslot));
         if (kind == 1 || kind == 2 || kind == 5) settings_save();
     }
     if (msg[0]) ImGui::TextColored(kAccentSoftV, "%s", msg);
@@ -122,7 +186,7 @@ extern "C" void controls_bindings_draw(float scale) {
             ImGui::TextUnformatted(bind_input_name(slot));
             ImGui::TableNextColumn();
             if (slot < BIND_PAD_COUNT) cell(BIND_DEV_PAD, slot, fam, cd, cs, ms);
-            else ImGui::TextDisabled(slot < BIND_RS_UP ? "Left stick" : "Right stick");
+            else ImGui::TextDisabled("%s", tr(slot < BIND_RS_UP ? "Left stick" : "Right stick"));
             ImGui::TableNextColumn();
             cell(BIND_DEV_KEY, slot, fam, cd, cs, ms);
         }
@@ -130,15 +194,15 @@ extern "C" void controls_bindings_draw(float scale) {
     }
     ImGui::Spacing();
     ImGui::BeginDisabled(bind_is_default(BIND_DEV_PAD));
-    if (ImGui::Button("Reset controller to defaults")) { bind_capture_cancel(); bind_reset(BIND_DEV_PAD); }
+    if (ImGui::Button(tr("Reset controller to defaults"))) { bind_capture_cancel(); bind_reset(BIND_DEV_PAD); }
     ImGui::EndDisabled();
     ImGui::SameLine();
     ImGui::BeginDisabled(bind_is_default(BIND_DEV_KEY));
-    if (ImGui::Button("Reset keyboard to defaults")) { bind_capture_cancel(); bind_reset(BIND_DEV_KEY); }
+    if (ImGui::Button(tr("Reset keyboard to defaults"))) { bind_capture_cancel(); bind_reset(BIND_DEV_KEY); }
     ImGui::EndDisabled();
     ImGui::PushTextWrapPos(0);
     ImGui::TextDisabled("%s", tr("Bindings apply to the game only. Menus keep a fixed layout (A / Cross or Enter selects, "
-                                 "B / Circle or Esc goes back), and the in-game menu always opens with F1 or Esc, or "
+                                 "B / Circle or Esc goes back), and the in-game menu always opens with F1 or F8, or "
                                  "the controller's Back + Start held together, or its Home / Guide button - so this page "
                                  "can't be locked out. The game's button icons follow the controller bindings."));
     ImGui::PopTextWrapPos();

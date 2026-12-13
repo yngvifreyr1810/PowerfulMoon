@@ -92,6 +92,52 @@ for _a in DRAW_SITES:
     PATCHES[_a] = _draw_distance(DRAW_SITES)
 
 
+# Shadow distance (runtime/hle/odyssey_draw.c odyssey_shadow_distance), times the factor at two places:
+#   - al::ShadowDirector::getCurrentFar (its parameter's far x the director's scale: fmul s0, s0, s1): how far from the
+#     camera models still cast shadows (its only caller is al::ModelCtrl::calcView);
+#   - al::ShadowDirector::update, the far handed to al::DepthShadowDrawer::setNearFar (mov v3.16b, v8.16b): how far the
+#     sun's shadow map reaches. (#135: only the first was patched; the shadows' reach didn't change.)
+# The value is the register each instruction leaves the far in.
+SHADOW_SITES = {0x7000a1e574: (0x1e210800, 0), 0x7000a1dfa0: (0x4ea81d03, 3)}
+
+
+def _shadow_distance(sites):
+    def patch(gen, a):
+        w = struct.unpack_from('<I', gen.nso.image, a - gen.base)[0]
+        want, reg = sites[a]
+        assert w == want, f'{a:#x}: {w:#x}'
+        code = ' '.join(gen.render_single(gen.lift(a), a, None, set()))
+        if reg == 3:  # (the shadow map's far: the runtime scales it, and can log it with the cascades' splits in s0-s2)
+            return (f'{code} {{ extern void odyssey_shadow_far(Cpu *); odyssey_shadow_far(c); }}  '
+                    f'/* {a:#x}: shadow distance (the far of the shadow map) */')
+        return (f'{code} {{ extern float odyssey_shadow_distance(void); '
+                f'FP_SETS({reg}, VSF32({reg}) * odyssey_shadow_distance()); }}  /* {a:#x}: shadow distance */')
+    return patch
+
+
+for _a in SHADOW_SITES:
+    PATCHES[_a] = _shadow_distance(SHADOW_SITES)
+
+
+# Field of view (runtime/hle/odyssey_draw.c odyssey_fov): al::CameraPoseUpdater::update turns the camera's vertical
+# field of view into radians (fmul s2, s1, s2) for al::Projection::setProj - the scene's projection, every camera.
+FOV_SITES = {0x7000837a50: 0x1e220822}
+
+
+def _fov(sites):
+    def patch(gen, a):
+        w = struct.unpack_from('<I', gen.nso.image, a - gen.base)[0]
+        assert w == sites[a], f'{a:#x}: {w:#x}'
+        code = ' '.join(gen.render_single(gen.lift(a), a, None, set()))
+        return (f'{code} {{ extern float odyssey_fov(float); FP_SETS(2, odyssey_fov(VSF32(2))); }}  '
+                f'/* {a:#x}: field of view */')
+    return patch
+
+
+for _a in FOV_SITES:
+    PATCHES[_a] = _fov(FOV_SITES)
+
+
 # Debug hooks (make gen with ODYSSEY_HOOKS=<addr>[,<addr>...], hex): each listed instruction first calls the runtime's
 # odyssey_debug_hook(c, addr) (runtime/hle/odyssey_debug.c, ODYSSEY_HOOK_LOG says what it logs), then runs as usual.
 # Only instructions that fall through or return (no branches).
@@ -171,6 +217,13 @@ def _wide_141(gen, a):
 PATCHES_141 = {SITES_141[HEAP_LOCK_SITE]: _heap_lock}
 for _a in WIDE_SITES_141:
     PATCHES_141[_a] = _wide_141
+SHADOW_SITES_141 = {0x700079e6a4: (0x1e210800, 0),  # al::ShadowDirector::getCurrentFar: fmul s0, s0, s1 (the same code)
+                    0x700079e190: (0x4ea81d03, 3)}  # al::ShadowDirector::update: the far for setNearFar
+for _a in SHADOW_SITES_141:
+    PATCHES_141[_a] = _shadow_distance(SHADOW_SITES_141)
+FOV_SITES_141 = {0x70005ae090: 0x1e220822}  # al::CameraPoseUpdater::update (the same code)
+for _a in FOV_SITES_141:
+    PATCHES_141[_a] = _fov(FOV_SITES_141)
 DRAW_SITES_141 = {SITES_141[a]: v for a, v in DRAW_SITES.items()}
 for _a in DRAW_SITES_141:
     PATCHES_141[_a] = _draw_distance(DRAW_SITES_141)
@@ -209,9 +262,66 @@ ORIGINAL_WRAPPERS_BY_BUILD = {
     },
 }
 
+# A code mod's module, by its offset from the module's base (the base is chosen at load: runtime/codemod.c subsdk4_base,
+# gen.py's base argument). The key is the module file's sha256 prefix, as gen.py computes it from the NSO it reads
+# ('sha256:552e8cb3' = SMOO-Plus SR-1.0.0's official subsdk4): these clang modules have no build id, and the embedded SDK
+# version they carry ('sdk910d1' there) is not unique to one binary. Our fork's build (sha256 fe0c76d5...) has the fix in
+# its source, so it has no entry here.
+ORIGINAL_WRAPPERS_REL_BY_BUILD = {
+    # SR-1.0.0's import stub for GameDataFunction::getNextStageName: its loading screen (SpeedbootLoad) reads the first
+    # byte of the answer, which is NULL on a save with no next stage (a first boot): runtime/hle/smoo_fixes.c
+    'sha256:552e8cb3': {
+        0x8cdc0: 'smoo_sr_next_stage_name',
+    },
+}
+
 def _coop_camera(gen, addr):
     return ('void odyssey_coop_near_zero(Cpu *); '
             f'c->x[30] = 0x{addr + 4:x}ull; odyssey_coop_near_zero(c);')
 
 PATCHES[0x700044dfb8] = _coop_camera
 PATCHES_141[0x70003f0cd4] = _coop_camera
+
+
+# Sherm, the tank capture (TankStateHack::updateCamera), resets its camera's gyro aim
+# (alCameraPoserFunction::resetGyro) when a flag of its asks: the camera's view (CameraPoser +0xa8, 1.4.1 +0xb0) is
+# read without a check, and a camera without its view crashed reading address 0 - a player entering a pipe in the
+# rainy Metro Kingdom with a Sherm nearby (#138, game 1.4.1). The three calls are skipped while the view is missing;
+# the reset then happens at the next update that has it.
+def _tank_reset_gyro(target, view_off):
+    def patch(gen, a):
+        ins = gen.lift(a)
+        assert ins.kind == 'bl' and ins.target == target, f'{a:#x}: unexpected resetGyro call'
+        code = ' '.join(gen.render_single(ins, a, None, set()))
+        return (f'{{ extern void f_{target:x}(Cpu *); uint64_t poser = c->x[0]; '
+                f'if (poser && *(const uint64_t *)(uintptr_t)(poser + {view_off:#x})) '
+                f'{{ {code} }} }}  /* {a:#x}: resetGyro only with a camera view (#138) */')
+    return patch
+
+
+for _a in (0x700018c3c8, 0x700018c5ac, 0x700018c6c8):
+    PATCHES[_a] = _tank_reset_gyro(0x7000835b20, 0xa8)
+for _a in (0x7000170b04, 0x7000170bb4, 0x7000170cd0):
+    PATCHES_141[_a] = _tank_reset_gyro(0x70005abe10, 0xb0)
+
+
+# Sherm's aim speed (#165; Controls > "Sherm aim" sliders, runtime/hle/input.c odyssey_sherm_aim). Its updateCamera
+# normalizes the right stick (any tilt is full speed in that direction) and builds an aim velocity per axis, +0xdc
+# horizontal and +0xe0 vertical, that grows by a fixed step each update up to a top speed - different steps and tops for
+# the two axes - and then adds it to the aim angles (+0xd0, +0xd4): `ldp s2, s3, [x19, #0xd0]; fadd s0, s0, s3
+# (vertical); fadd s1, s1, s2 (horizontal)`. The velocity is scaled there, before each add: speed and build-up both
+# follow the slider, each axis its own; 100% is the game's own.
+def _sherm_aim(word, reg, axis):
+    def patch(gen, a):
+        w = struct.unpack_from('<I', gen.nso.image, a - gen.base)[0]
+        assert w == word, f'{a:#x}: {w:#x}'
+        code = ' '.join(gen.render_single(gen.lift(a), a, None, set()))
+        return (f'{{ extern float odyssey_sherm_aim(int); FP_SETS({reg}, VSF32({reg}) * odyssey_sherm_aim({axis})); }} '
+                f'{code}  /* {a:#x}: Sherm aim speed (#165) */')
+    return patch
+
+
+PATCHES[0x700018c554] = _sherm_aim(0x1e232800, 0, 1)      # fadd s0, s0, s3: vertical
+PATCHES[0x700018c558] = _sherm_aim(0x1e222821, 1, 0)      # fadd s1, s1, s2: horizontal
+PATCHES_141[0x7000170dd8] = _sherm_aim(0x1e232800, 0, 1)
+PATCHES_141[0x7000170ddc] = _sherm_aim(0x1e222821, 1, 0)

@@ -5,7 +5,7 @@
 #include "../ipc.h"
 #include "../settings.h"
 
-void input_vibration(uint32_t handle, float amp_low, float amp_high);  // (hle/input.c)
+void input_vibration(uint32_t handle, const float value[4]);  // (hle/input.c; value: VibrationValue)
 
 static uint32_t new_event_handle(void) {
     uint32_t w, r;
@@ -36,14 +36,17 @@ SERVICE("hid", hid) {
     case 129: OUT(int64_t, 0) = 0; resp_size(resp, 8); break;      // GetNpadHandheldActivationMode
     // vibration (the SDK's nn::hid::SendVibrationValue(s): the game's HD rumble) onto the gamepad (hle/input.c)
     case 201:  // SendVibrationValue: handle, VibrationValue (low amplitude, low frequency, high amplitude, high frequency)
-        input_vibration(IN(uint32_t, 0), IN(float, 4), IN(float, 12));
+        {
+            const float v[4] = {IN(float, 4), IN(float, 8), IN(float, 12), IN(float, 16)};
+            input_vibration(IN(uint32_t, 0), v);
+        }
         break;
     case 206: {  // SendVibrationValues: the handles and the values, two arrays
         IpcBuf *hb = in_buf(req, 0), *vb = in_buf(req, 1);
         if (!hb || !vb) break;
         const uint32_t *h = (const uint32_t *)(uintptr_t)hb->addr;
         const float *v = (const float *)(uintptr_t)vb->addr;
-        for (uint64_t i = 0; i < hb->size / 4 && (i + 1) * 16 <= vb->size; i++) input_vibration(h[i], v[i * 4], v[i * 4 + 2]);
+        for (uint64_t i = 0; i < hb->size / 4 && (i + 1) * 16 <= vb->size; i++) input_vibration(h[i], v + i * 4);
         break;
     }
     case 202: case 203: case 207: case 208: case 209: break;
@@ -79,8 +82,9 @@ static void language_list(IpcReq *req, IpcResp *resp, int max) {
 
 SERVICE("set", set) {
     (void)s;
+    extern const char *odyssey_system_language(void);  // (hle/odyssey_language.c)
     switch (req->cmd) {
-    case 0: OUT(uint64_t, 0) = lang_code(settings_language()); resp_size(resp, 8); break;  // GetLanguageCode
+    case 0: OUT(uint64_t, 0) = lang_code(odyssey_system_language()); resp_size(resp, 8); break;  // GetLanguageCode
     case 1: language_list(req, resp, 15); break;                                   // GetAvailableLanguageCodes
     case 2: {                                                                      // MakeLanguageCode
         uint32_t i = IN(uint32_t, 0);

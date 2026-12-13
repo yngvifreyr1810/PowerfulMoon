@@ -16,6 +16,7 @@
 #include <unistd.h>
 
 #include "../platform.h"
+#include "../rt.h"  // GUEST_LO / GUEST_HI (the window the aliases live in), RTLD_BASE / RTLD_SIZE (the code mod's slot)
 
 static mach_timebase_info_data_t tb;
 
@@ -25,6 +26,7 @@ static mach_timebase_info_data_t tb;
 #include <sys/stat.h>
 #include "../paths.h"
 static char g_log_path[1024];
+static int g_parent_stdout = -1;  // (the stdout this process was given, before it went into the log)
 const char *plat_log_path(void) { return g_log_path; }
 static void log_to_file_without_terminal(void) {
     if (isatty(STDERR_FILENO)) return;
@@ -37,12 +39,27 @@ static void log_to_file_without_terminal(void) {
     for (char *c = dir + 1; *c; c++)
         if (*c == '/') { *c = 0; mkdir(dir, 0755); *c = '/'; }
     mkdir(dir, 0755);
-    snprintf(path, sizeof path, "%s/SuperOdysseyRecomp.log", dir);
+    snprintf(path, sizeof path, "%s/%s.log", dir, plat_log_name());
     bool append = getenv("ODYSSEY_LOG_APPEND") != NULL;
     if (!freopen(path, append ? "a" : "w", stderr)) return;
     snprintf(g_log_path, sizeof g_log_path, "%s", path);
+    fflush(stdout);
+    g_parent_stdout = dup(STDOUT_FILENO);  // (plat_parent_line: RecompLauncher reads the setup step's lines there)
     dup2(STDERR_FILENO, STDOUT_FILENO);
     setenv("ODYSSEY_LOG_APPEND", "1", 1);
+}
+
+void plat_parent_line(const char *line) {
+    if (g_parent_stdout < 0) {  // (stdout as given: a terminal, or not moved)
+        printf("%s\n", line);
+        fflush(stdout);
+        return;
+    }
+    fprintf(stderr, "%s\n", line);  // (the log)
+    char buf[1100];
+    int n = snprintf(buf, sizeof buf, "%s\n", line);
+    if (n > (int)sizeof buf - 1) n = (int)sizeof buf - 1;
+    if (n > 0 && write(g_parent_stdout, buf, (size_t)n) < 0) {}
 }
 
 void plat_init(void) { log_to_file_without_terminal(); }
@@ -52,6 +69,47 @@ bool plat_reserve_guest(uint64_t lo, uint64_t hi) {
     // Untouched pages cost nothing.
     mach_vm_address_t a = lo;
     return mach_vm_allocate(mach_task_self(), &a, hi - lo, VM_FLAGS_FIXED) == KERN_SUCCESS;
+}
+
+// The window's end and the heap's limit (rt.h). macOS keeps both: its Metal renderer (nvn/metal.m) makes the heap one
+// buffer of HEAP_MAX bytes, so Extended memory isn't offered here (plat_extend_guest: false).
+uint64_t g_guest_hi = GUEST_HI_DEFAULT, g_heap_max = HEAP_MAX_DEFAULT;
+bool plat_extend_guest(uint64_t lo, uint64_t hi, uint64_t new_hi) { (void)lo; (void)hi; (void)new_hi; return false; }
+
+// ---- the code mod's rtld slot (rt.h RTLD_BASE / RTLD_SIZE)
+// macOS keeps 0xFC0000000-0x7000000000 for itself: prot 0/0, mach_vm_allocate there fails with KERN_NO_SPACE on macOS 15
+// and 26 (the app, dyld's shared cache, the stacks and malloc; macOS 26 had malloc reservations as high as 0x768000000,
+// randomised). So the slot can't sit directly below main's as it does on Linux and Windows: it is reserved on its own, at
+// the highest free 16 MB-aligned place scanning down from 0xF00000000 - RTLD_SIZE to 0x400000000. 16 MB-aligned so an
+// alias of it at a 64 KB-congruent address in the alias region is at the same offset in its pages (plat_alias below).
+// Finding nothing is not fatal: no slot this boot, so the code mod doesn't run (rtld.c rtld_build's why) and the game runs
+// vanilla. LibHakkun sorts its module list by base with rtld first, so the base has to be below MAIN_BASE any way.
+#define RTLD_SCAN_HI (0xF00000000ull - RTLD_SIZE)
+#define RTLD_SCAN_LO 0x400000000ull
+
+static uint64_t g_rtld_base;
+uint64_t rt_rtld_base(void) { return g_rtld_base; }
+
+static void reserve_rtld_slot(void) {
+    if (g_rtld_base) return;  // (already reserved: called once, from plat_reserve_guest_space)
+    for (uint64_t at = RTLD_SCAN_HI; at >= RTLD_SCAN_LO; at -= RTLD_SIZE) {
+        mach_vm_address_t a = at;
+        if (mach_vm_allocate(mach_task_self(), &a, RTLD_SIZE, VM_FLAGS_FIXED) == KERN_SUCCESS) {
+            g_rtld_base = at;
+            fprintf(stderr, "[plat] rtld slot %#llx+%#llx (below macOS' range 0xFC0000000-0x7000000000)\n",
+                    (unsigned long long)at, (unsigned long long)RTLD_SIZE);
+            return;
+        }
+    }
+    fprintf(stderr, "[plat] no free 16 MB below the game for the code mod's rtld slot (macOS keeps "
+                    "0xFC0000000-0x7000000000 for itself): it doesn't run this boot\n");
+}
+
+// The app's start-up (runtime/main.c's constructor): the window, then the rtld slot right after it.
+bool plat_reserve_guest_space(uint64_t lo, uint64_t hi) {
+    if (!plat_reserve_guest(lo, hi)) return false;
+    reserve_rtld_slot();
+    return true;
 }
 
 // Fresh zero pages over the whole window (the old ones are released at once).
@@ -70,6 +128,80 @@ int plat_written_pages(uint64_t addr, uint64_t size, uint64_t *pages, int max, u
 int plat_protect(uint64_t addr, uint64_t size, int prot) {
     int p = prot == PLAT_PROT_NONE ? PROT_NONE : prot == PLAT_PROT_READ ? PROT_READ : PROT_READ | PROT_WRITE;
     return mprotect((void *)(uintptr_t)addr, size, p);
+}
+
+// ---- shared pages and their aliases (a code mod's RW view of the modules' code: platform.h, kernel.c svcMapProcessMemory)
+// A shared range is anonymous VM memory (plat_share: mach_vm_allocate), and mach_vm_remap with copy=FALSE maps that
+// memory at another address rather than copying it: a write through the alias is a write at the original, which is what
+// LibHakkun's mapRoToRw needs (it writes the game's code through the alias, and the lifted code reads the words at the
+// original address). A Mach mapping covers whole pages - 16 KB on Apple Silicon, 4 KB on Intel Macs - so the alias has to
+// sit at the same offset in its page as its source, and a range is rounded to the pages it touches: the recomp fork's
+// LibHakkun picks 64 KB-congruent aliases (16 KB-congruent too); an official build's random 4 KB-aligned alias is refused,
+// which runtime/codemod.c codemod_runs_on keeps from loading here in the first place.
+extern vm_size_t vm_page_size;  // (<mach/vm_page_size.h>: the VM's page, not a hardware one)
+static uint64_t page_size(void) {
+    static uint64_t page;
+    if (!page) page = vm_page_size ? (uint64_t)vm_page_size : (uint64_t)getpagesize();
+    return page;
+}
+static bool inside_window(uint64_t addr, uint64_t size) {
+    if (!size) return false;
+    if (addr >= GUEST_LO && addr + size <= GUEST_HI) return true;
+    // (a code mod's rtld image: its own reservation below the window, rt.h RTLD_BASE - 0: no slot this boot)
+    uint64_t base = RTLD_BASE;
+    return base && addr >= base && addr + size <= base + RTLD_SIZE;
+}
+
+// Fresh anonymous pages over the range, as Linux's MAP_SHARED|MAP_ANONYMOUS|MAP_FIXED and Windows' new section: a range
+// shared twice starts empty again, and the range is an object of its own for the aliases below.
+bool plat_share(uint64_t addr, uint64_t size) {
+    if (!inside_window(addr, size)) return false;
+    uint64_t page = page_size();
+    mach_vm_address_t a = addr & ~(page - 1);
+    uint64_t len = ((addr + size + page - 1) & ~(page - 1)) - a;
+    if (mach_vm_allocate(mach_task_self(), &a, len, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE) != KERN_SUCCESS) {
+        fprintf(stderr, "[plat] share %llx+%llx: no pages\n", (unsigned long long)addr, (unsigned long long)size);
+        return false;
+    }
+    return true;
+}
+
+bool plat_alias(uint64_t dst, uint64_t src, uint64_t size) {
+    if (!inside_window(dst, size) || !inside_window(src, size)) return false;
+    if (dst < src + size && src < dst + size) return false;  // (the alias is somewhere else)
+    uint64_t page = page_size();
+    if ((dst - src) % page) {
+        fprintf(stderr, "[plat] alias %llx of %llx+%llx: they are at %llx and %llx in their %llu KB pages\n",
+                (unsigned long long)dst, (unsigned long long)src, (unsigned long long)size,
+                (unsigned long long)(dst % page), (unsigned long long)(src % page), (unsigned long long)(page >> 10));
+        return false;
+    }
+    uint64_t lo = src & ~(page - 1), low = src - lo;
+    uint64_t len = ((src + size + page - 1) & ~(page - 1)) - lo;
+    mach_vm_address_t a = (mach_vm_address_t)(dst - low);  // (the alias's page: the source page's start, moved by dst - src)
+    vm_prot_t cur = VM_PROT_NONE, max = VM_PROT_NONE;  // (VM_PROT_NONE: the source's protections)
+    kern_return_t kr = mach_vm_remap(mach_task_self(), &a, len, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE,
+                                     mach_task_self(), lo, 0 /* copy: share the pages, don't copy them */, &cur, &max,
+                                     VM_INHERIT_NONE);
+    if (kr != KERN_SUCCESS) {
+        fprintf(stderr, "[plat] alias %llx of %llx+%llx: mach_vm_remap %llu KB at %llx: %d\n", (unsigned long long)dst,
+                (unsigned long long)src, (unsigned long long)size, (unsigned long long)(len >> 10),
+                (unsigned long long)(dst - low), (int)kr);
+        return false;
+    }
+    return true;
+}
+
+bool plat_unalias(uint64_t dst, uint64_t size) {
+    if (!inside_window(dst, size)) return false;
+    uint64_t page = page_size();
+    mach_vm_address_t a = dst & ~(page - 1);
+    uint64_t len = ((dst + size + page - 1) & ~(page - 1)) - a;
+    if (mach_vm_allocate(mach_task_self(), &a, len, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE) != KERN_SUCCESS) {
+        fprintf(stderr, "[plat] unalias %llx+%llx: no fresh pages\n", (unsigned long long)dst, (unsigned long long)size);
+        return false;
+    }
+    return true;
 }
 
 uint64_t plat_now_ns(void) {
@@ -96,6 +228,9 @@ void plat_thread_realtime(uint64_t period_ns) {
     thread_policy_set(pthread_mach_thread_np(pthread_self()), THREAD_TIME_CONSTRAINT_POLICY, (thread_policy_t)&pol,
                       THREAD_TIME_CONSTRAINT_POLICY_COUNT);
 }
+int plat_thread_boost_begin(void) { return 0; }  // (see platform.h)
+void plat_thread_boost_end(int old) { (void)old; }
+void plat_thread_guest_priority(bool high) { (void)high; }
 
 bool plat_is_steam_deck(void) { return false; }
 
@@ -117,6 +252,7 @@ const char *plat_symbol(uint64_t pc, uint64_t *offset) {
     return di.dli_sname;
 }
 
+uint64_t plat_process_cpu_ns(void) { return 0; }
 uint64_t plat_private_bytes(void) { return 0; }
 uint64_t plat_resident_bytes(void) { return 0; }
 uint64_t plat_total_ram(void) { return 0; }

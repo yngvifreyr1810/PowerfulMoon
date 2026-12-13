@@ -9,6 +9,14 @@
 #pragma once
 
 void opt_begin(const char *id, float scale);
+// The game's own page look (menu.mm native_page, #130): on, the rows are one full-width column - label, then
+// < value > - with no description pane, sections as grey bars and no dropdowns (left / right and A step a value).
+// opt_native_desc: the selected / hovered row's description; opt_native_section: one grey section bar.
+void opt_native(bool on);
+bool opt_native_on(void);
+void opt_focus_next(void);  // the next row takes the controller's cursor
+const char *opt_native_desc(void);
+void opt_native_section(const char *title);
 void opt_section(const char *title);
 bool opt_toggle(const char *label, bool *v, bool def, const char *desc);
 // wrap: past the last value back to the first (and the other way); false: stops at the ends
@@ -21,6 +29,13 @@ bool opt_slider(const char *label, float *v, float lo, float hi, float step, flo
 // (if given) is shown for lo instead (e.g. "Any")
 bool opt_int(const char *label, int *v, int lo, int hi, int step, int def, const char *fmt, const char *desc,
              const char *lo_name = NULL);
+// the next opt_choice / opt_choice_avail as a dropdown: a click or A opens its list (left / right still step)
+void opt_next_dropdown(void);
+bool opt_dropdown_recent(void);  // a dropdown's list was open a frame ago (its B / Esc isn't the menu's)
+// a line under the next row's description (worked out live, e.g. the memory its choice takes)
+void opt_next_note(const char *note);
+// the same as a slider: a track the mouse drags (left / right step, held: faster; A: back to the default)
+bool opt_int_slider(const char *label, int *v, int lo, int hi, int step, int def, const char *fmt, const char *desc);
 // an action: true when activated
 bool opt_button(const char *label, const char *desc);
 // one of a set of choices (a ring on the right, filled when selected); true when chosen
@@ -42,3 +57,8 @@ void opt_end(void);
 // the next page's first row takes the controller's cursor (Down on the tab bar: ImGui's own pick across the nested
 // panes was unreliable - some tabs went to a row further down, some nowhere). Cleared by the next opt_begin / call.
 void opt_focus_first(bool on);
+// Mark the next row with an inline "Restart" badge (shown when a restart-only setting differs from boot state).
+void opt_next_restart(void);
+// Live settings search filter (Ctrl+F): non-empty string hides rows whose label/description do not match.
+void opt_set_filter(const char *query);
+bool opt_filter_active(void);

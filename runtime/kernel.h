@@ -33,7 +33,10 @@ struct KThread {
     uint32_t wait_tag, wait_result;
     KThread *wnext;
     KThread *snext;        // in WaitSynchronization (g_syncwaiters)
+    KObject *sync_objs[16];
+    int sync_n;            // > 16 means wake on any signal
     pthread_cond_t cond;   // each thread sleeps on its own condition; wakers signal it directly
+    pthread_cond_t gcond;  // core gate condition: gate_leave wakes only gate_best(g)
     // in-place reboot (kernel_stop_threads): thread_main's setjmp point, where the thread unwinds to and ends
     jmp_buf unwind;
     bool started, finished, joined;  // (joined: its host thread collected - kernel.c reap_finished)
@@ -64,10 +67,20 @@ typedef struct {
 extern pthread_mutex_t g_klock;
 extern KThread *g_waitlist;
 
+// Reboot, step 1 (runtime/main.c teardown calls it with a function that keeps the window responsive; then kernel_reset,
+// then guest memory is wiped): every guest thread unwinds and is joined. No hooks: nothing in the runtime needs one.
+void kernel_stop_threads(void (*idle)(void));
+
 KObject *handle_get(uint32_t h);
 uint32_t kernel_new_handle(KObject *o);
 void kernel_signal(KObject *o);  // caller holds g_klock
+// The memory map's answer for an address: its region's type (0 free, 3 code, 4 a module's data, 0x10 the runtime's own:
+// runtime/kernel.c's regions). A code mod's RW alias goes where this says free (runtime/rtld.c map_ro_to_rw).
+uint32_t kernel_query_type(uint64_t addr);
 KEvent *kernel_create_event_pair(uint32_t *writable, uint32_t *readable);
 KThread *kernel_current_thread(void);
 void kernel_dump_threads(void);  // every thread's wait state and guest call chain into the log
-uint64_t kernel_heap_size(void);  // bytes from HEAP_BASE set by SetHeapSize
+uint64_t kernel_heap_size(void);  // bytes from HEAP_BASE to the heap's end (SetHeapSize)
+// Extended memory (rt.h HEAP_MAX): on if `setting` (settings.ini extended_memory; ODYSSEY_EXTENDED_MEMORY overrides) and
+// the guest window could grow. Once, before the first boot (runtime/main.c).
+void kernel_memory_layout_init(bool setting);

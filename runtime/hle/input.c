@@ -10,6 +10,7 @@
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "../hle.h"
 #include "../nvn/nvn.h"
@@ -21,6 +22,10 @@
 #include "../kernel.h"
 #include "../nvn/kbprompts.h"
 #include "motion_gate.h"
+#include "dsu.h"
+#include "dualsense_haptics.h"
+#include "../switch2.h"
+#include "../xinput_fallback.h"
 
 enum {
     BTN_A = 0, BTN_B, BTN_X, BTN_Y, BTN_LSTICK, BTN_RSTICK, BTN_L, BTN_R, BTN_ZL, BTN_ZR, BTN_PLUS, BTN_MINUS,
@@ -36,7 +41,38 @@ static _Thread_local bool tick_input_active;
 static _Atomic int32_t key_lx, key_ly, key_rx, key_ry, pad_lx, pad_ly, pad_rx, pad_ry;
 static uint8_t keys_down[BIND_KEY_CODE_COUNT];  // (keys, then the mouse buttons: input_bind.h)
 static _Atomic bool shake_pad_down;  // (the shake button: event thread -> hid_sixaxis_states)
+static _Atomic bool walk_pad_down;   // (the walk modifier's controller button, held: event thread -> fill_state)
+static _Atomic uint64_t shake_inject_until_ns;  // (Homing throw: fill_state -> the motion history, a short shake)
+static _Atomic bool spin_pad_pressed, shot_pad_pressed;  // (the spin throw's / screenshot's button pressed: -> fill_state)
+static _Atomic bool spin_key_pressed, shot_key_pressed;  // (their keys / mouse buttons)
+static _Atomic bool up_pad_pressed, up_key_pressed, down_pad_pressed, down_key_pressed;  // (the up throw's button / key pressed: -> fill_state)
 static SDL_Gamepad *pad;
+static _Atomic bool pad_is_fine;  // (Switch Pro / Joy-Con / DualSense: cached on event thread for input_vibration)
+static pthread_mutex_t pad_rumble_lock = PTHREAD_MUTEX_INITIALIZER;  // guards pad close vs SDL_RumbleGamepad
+#ifdef _WIN32
+static bool haptics_shutdown;
+static _Atomic bool haptics_refresh_pending;
+
+void input_haptics_refresh(void) {
+    atomic_store(&haptics_refresh_pending, true);
+}
+
+static void haptics_apply_pending(void) {
+    if (!atomic_exchange(&haptics_refresh_pending, false)) return;
+    pthread_mutex_lock(&pad_rumble_lock);
+    if (!haptics_shutdown) dualsense_haptics_set_pad(pad);
+    pthread_mutex_unlock(&pad_rumble_lock);
+}
+
+void input_haptics_shutdown(void) {
+    pthread_mutex_lock(&pad_rumble_lock);
+    if (!haptics_shutdown) {
+        haptics_shutdown = true;
+        dualsense_haptics_shutdown();
+    }
+    pthread_mutex_unlock(&pad_rumble_lock);
+}
+#endif
 // ---- The Steam Deck's gyro with Steam Input on (#68, #89, #100). Steam gives the game its virtual controller
 // (0x28de/0x11ff: buttons and sticks as the player set them up in Steam) and hides the Deck's own controller
 // (0x28de/0x1205) through SDL_GAMECONTROLLER_IGNORE_DEVICES - and the virtual one has no motion sensors, so the game
@@ -150,17 +186,56 @@ static void latch_presses(uint64_t buttons) {
 static uint64_t menu_mouse_bits(void);  // (the mouse in the game's menus: below)
 static bool menu_mouse_owns(int sc);    // a mouse button held as a menu button (its own binding then sleeps)
 static int bound_key(int sc) { return held_key(sc) && !menu_mouse_owns(sc); }
+// (a key given to an extra action - shake, spin throw, screenshot - doesn't also press the game input it is bound to)
+static int game_key(int sc) { return bound_key(sc) && !bind_action_owns_key(sc); }
 
 // Through the bindings (runtime/hle/bindings.c: g_bind_key), read on every key event, so a rebind applies at once.
+static bool game_not_playing(void);
+static int8_t menu_enter_latch;  // Enter (either): 1 the menus' A while held, -1 its own binding, 0 up (decided as it goes down)
+static bool in_game_menu(void);
+// The event thread and the game's frames (menu_mouse_frame) both work the buttons out: one at a time, or the one that
+// read the state first could store it last - a button just let go stayed pressed, and a controller's player, whose
+// presses never come through here, kept it (#290).
+static pthread_mutex_t keyboard_lock = PTHREAD_MUTEX_INITIALIZER;
+static void recompute_keyboard_locked(void);
 static void recompute_keyboard(void) {
-    uint64_t b = menu_mouse_bits();
+    pthread_mutex_lock(&keyboard_lock);
+    recompute_keyboard_locked();
+    pthread_mutex_unlock(&keyboard_lock);
+}
+static void recompute_keyboard_locked(void) {
+    // Enter in the game's menus is their A - confirm, as a left click - whatever it is bound to for play (#130: the
+    // menus have their own keys, the same in every one). Which one is decided as it goes down.
+    if (!held_key(SDL_SCANCODE_RETURN) && !held_key(SDL_SCANCODE_KP_ENTER)) menu_enter_latch = 0;
+    else if (!menu_enter_latch) menu_enter_latch = in_game_menu() ? 1 : -1;
+    uint64_t b = menu_mouse_bits() | (menu_enter_latch == 1 ? 1ull << BIND_A : 0);
+    bool menus = in_game_menu();
     for (int i = 0; i < BIND_PAD_COUNT; i++)
-        if (bound_key(g_bind_key[i])) b |= 1ull << i;
+        if (game_key(menus ? bind_menu_key(i) : g_bind_key[i])) b |= 1ull << i;
+    // Esc, as in a native PC game (it can't be bound): in play it pauses (+); in the game's menus it goes back (B) - out
+    // of Options, a shop or the map, and on the pause menu's first page back to the game. Which one is chosen as it goes
+    // down.
+    static int esc_bit = -1;
+    if (!held_key(SDL_SCANCODE_ESCAPE)) esc_bit = -1;
+    else if (esc_bit < 0) esc_bit = game_not_playing() ? BIND_B : BIND_PLUS;
+    if (esc_bit >= 0) b |= 1ull << esc_bit;
     latch_presses(b & ~atomic_exchange(&key_buttons, b));
-    key_lx = (bound_key(g_bind_key[BIND_LS_RIGHT]) - bound_key(g_bind_key[BIND_LS_LEFT])) * 32767;
-    key_ly = (bound_key(g_bind_key[BIND_LS_UP]) - bound_key(g_bind_key[BIND_LS_DOWN])) * 32767;
-    key_rx = (bound_key(g_bind_key[BIND_RS_RIGHT]) - bound_key(g_bind_key[BIND_RS_LEFT])) * 32767;
-    key_ry = (bound_key(g_bind_key[BIND_RS_UP]) - bound_key(g_bind_key[BIND_RS_DOWN])) * 32767;
+    key_lx = (game_key(g_bind_key[BIND_LS_RIGHT]) - game_key(g_bind_key[BIND_LS_LEFT])) * 32767;
+    key_ly = (game_key(g_bind_key[BIND_LS_UP]) - game_key(g_bind_key[BIND_LS_DOWN])) * 32767;
+    key_rx = (game_key(g_bind_key[BIND_RS_RIGHT]) - game_key(g_bind_key[BIND_RS_LEFT])) * 32767;
+    key_ry = (game_key(g_bind_key[BIND_RS_UP]) - game_key(g_bind_key[BIND_RS_DOWN])) * 32767;
+    // the spin throw's and screenshot's keys: their presses (taken by fill_state)
+    static bool spin_was, shot_was, up_was;
+    bool spin = bound_key(g_settings.spin_key), shot = bound_key(g_settings.shot_key), up = bound_key(g_settings.up_key);
+    if (up && !up_was) atomic_store(&up_key_pressed, true);
+    up_was = up;
+    static bool down_was;
+    bool down = bound_key(g_settings.down_key);
+    if (down && !down_was) atomic_store(&down_key_pressed, true);
+    down_was = down;
+    if (spin && !spin_was) atomic_store(&spin_key_pressed, true);
+    if (shot && !shot_was) atomic_store(&shot_key_pressed, true);
+    spin_was = spin, shot_was = shot;
 }
 
 // The Controls tab's stick deadzone and range (percent, each stick: input_bind.h stick_shape). The SDL gamepad is read
@@ -185,17 +260,25 @@ static void deadzone(int32_t *x, int32_t *y, bool right) {
 }
 
 // Controller buttons (and the triggers as buttons) -> Switch buttons through g_bind_pad; the sticks stay the sticks.
-static void recompute_pad(void) {
-    uint32_t host = test_pad;
+static uint32_t pad_held_back;  // buttons held when a menu closed: the game doesn't get them until they're let go
+static uint32_t read_pad_host(void) {
+    uint32_t host = 0;
     if (pad && !host_test) {
         for (int i = 0; i < SDL_GAMEPAD_BUTTON_COUNT; i++)
             if (SDL_GetGamepadButton(pad, (SDL_GamepadButton)i)) host |= 1u << i;
         if (SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) > 16000) host |= 1u << PADB_LTRIGGER;
         if (SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) > 16000) host |= 1u << PADB_RTRIGGER;
     }
+    return host;
+}
+static void recompute_pad(void) {
+    uint32_t host = read_pad_host();
+    pad_held_back &= host;
+    host = (host & ~pad_held_back) | test_pad;
     uint64_t b = 0;
     for (int i = 0; i < BIND_PAD_COUNT; i++)
-        if (g_bind_pad[i] >= 0 && g_bind_pad[i] < PADB_HOST_COUNT && (host >> g_bind_pad[i] & 1)) b |= 1ull << i;
+        if (g_bind_pad[i] >= 0 && g_bind_pad[i] < PADB_HOST_COUNT && (host >> g_bind_pad[i] & 1) &&
+            !bind_action_owns_pad(g_bind_pad[i])) b |= 1ull << i;  // (an extra action's button isn't a game button)
     latch_presses(b & ~atomic_exchange(&pad_buttons, b));
     if (!pad || host_test) { pad_lx = test_lx, pad_ly = test_ly, pad_rx = pad_ry = 0; return; }
     int32_t x = SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFTX), y = -SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFTY);
@@ -211,13 +294,17 @@ static void recompute_pad(void) {
 // camera: the speed of the movement, sampled every ~12 ms (the game reads it several times a frame), is a stick's
 // tilt. MOUSE_FULL counts a second make a full tilt at 100% sensitivity; any movement tilts at least MOUSE_MIN, past
 // the camera's own threshold, so a slow movement still turns it.
-// The game's camera takes it straight (hle__ZNK18ProjectCameraInput14calcInputStick below), with no stick's limit:
-// a quick movement turns the camera as far as the mouse went, up to MOUSE_OVER times a full tilt. Elsewhere (no camera
-// asking: the map, menus) it is the right stick, up to full tilt.
-// ODYSSEY_MOUSE_FULL / ODYSSEY_MOUSE_MIN (0..0.9) / ODYSSEY_MOUSE_OVER (1..40) override them (tuning).
+// Mario's follow camera takes it as degrees (input_mouse_direct, odyssey_120.c follow_update). Every other camera that
+// asks (hle__ZNK18ProjectCameraInput14calcInputStick below: captures, races, fixed cameras) gets it as a stick tilt of
+// at most MOUSE_OVER (full tilt: that camera's own top speed); what a quick movement had beyond that is carried into
+// the next updates (up to MOUSE_CARRY full tilts), so the camera still turns as far, at the speed a stick could. (Up
+// to 1.3.4 it was up to 10 full tilts at once: in the Bound Bowl race, whose camera turns faster than Mario's, a normal
+// hand movement spun it round, #283.) Elsewhere (no camera asking: the map, menus) it is the right stick, up to full tilt.
+// ODYSSEY_MOUSE_FULL / ODYSSEY_MOUSE_OVER (1..40) override them (tuning).
 #define MOUSE_FULL 400.0f
 #define MOUSE_MIN 0.25f
-#define MOUSE_OVER 10.0f
+#define MOUSE_OVER 1.0f
+#define MOUSE_CARRY 2.0f
 static _Atomic uint64_t g_camera_asked_ns;  // the game's camera last read its stick (the mouse goes there, not the pad)
 static _Atomic int32_t mouse_acc_x, mouse_acc_y;  // movement since the last sample, in 1/16 counts
 static _Atomic bool mouse_held;                   // the pointer is held: its movement goes to the camera
@@ -228,28 +315,45 @@ static void mouse_add(float dx, float dy) {
 static void mouse_forget(void) { atomic_store(&mouse_acc_x, 0), atomic_store(&mouse_acc_y, 0); }
 
 // The mouse in the game's own menus (#64; Controls > "Mouse in menus", `mouse_menus` in powermoon.ini): while the
-// game's camera isn't reading its stick - the title and file select, the pause menu, shops, dialogue, but not while
-// Mario is being played - the mouse buttons act as the menu's buttons: left click A (confirm), right click and the Back
-// button B (back), and each wheel notch the wheel hasn't been bound to one D-pad step up or down. The buttons do so
-// even when they are bound for play (#90: Mouse Left bound to Y left the menus without a click); while one is held as
-// a menu button its binding gives nothing, so the menu doesn't also see Y. On the map (A does nothing there) a bound
-// left click keeps its binding: Y opens the map's lists; right click stays B there (it closes the lists and the map).
-// Whether a press is a menu
-// press is decided when it starts, so a click begun in a menu ends as it began; a click that focuses the window is
-// not a press. ODYSSEY_LOG_MOUSE=1 logs the switches between menu and play.
+// game's camera isn't reading its stick - the title and file select, the pause menu, shops, dialogue, the map, but not
+// while Mario is being played - the menus have their own controls, the same in every one whatever is bound for play
+// (#130): left click (and Enter, above) A - confirm -, right click and the Back button B - back -, and each wheel notch
+// the wheel hasn't been bound to one D-pad step up or down. While a button is held as a menu button its binding gives
+// nothing (#90: Mouse Left bound to Y; the menu doesn't also see Y). (Up to 1.4.1 a mouse button bound to the game's A
+// or B was that in the menus, #151, and on the map a bound left click kept its binding: with Mouse Left bound to Y a
+// click there opened the lists instead of warping, and the prompts asked for the right button to confirm.)
+// On the map a left click is A when it is a tap - warp to what the cursor is on -, and a hold or a drag moves the map
+// (below: map_drag). Whether a press is a menu press is decided when it starts, so a click begun in a menu ends as it
+// began; a click that focuses the window is not a press. ODYSSEY_LOG_MOUSE=1 logs the switches between menu and play.
 #define MENU_MOUSE_CAMERA_NS 250000000ull  // the camera this long silent: not playing (it reads its stick every update)
 #define MENU_WHEEL_HOLD_NS 50000000ull     // a wheel step: the D-pad this long held, then as long released
 static const struct { int code, bit; } k_menu_mouse[] = {
     {BIND_MOUSE_LEFT, BIND_A}, {BIND_MOUSE_RIGHT, BIND_B}, {BIND_MOUSE_X1, BIND_B}};
 static uint8_t menu_mouse_latch[3];          // the button each mouse button gives while held: bit + 1, 0xff none, 0 up
+#define LATCH_MAP 0xfe                       // (the left button held on the map: a tap or a drag, below)
+// The map and the left button (#130): a click is A for MAP_TAP_HOLD_NS after it is let go - travel to what the cursor
+// is on -, however long it was held; once the pointer has moved MAP_TAP_MOVE layout units from where it went down, the
+// press is a drag: the pointer's movement is the left stick (the map follows the hand) and letting go does nothing. (A
+// Steam Deck touchpad click moves the pointer a little as the pad is pressed: 10 units and a 450 ms limit made most
+// of its clicks drags - no travel, Deck 2026-12-12.) Each press logs what it was.
+#define MAP_TAP_MOVE 28.0f
+#define MAP_TAP_HOLD_NS 90000000ull
+static _Atomic uint64_t map_tap_until_ns;    // the tap's A, held until then
+static uint64_t map_press_ns;                // the left button went down on the map then
+static float map_press_x, map_press_y;       // ... with the pointer there (layout units)
+static bool map_dragging;
+static _Atomic int32_t map_drag_lx, map_drag_ly;  // the drag as the left stick
 static _Atomic uint64_t menu_wheel_bit;      // the D-pad bit a wheel step holds now
 static _Atomic int menu_wheel_steps[2];      // wheel notches waiting: up, down
+static _Atomic int32_t menu_map_zoom;        // on the map, a wheel step tilts the right stick instead: its y now
 static _Atomic uint64_t window_focus_ns;     // when the window last came to the front
 static bool mouse_code_bound(int code) {
     for (int i = 0; i < BIND_KEY_COUNT; i++)
         if (g_bind_key[i] == code) return true;
-    return g_settings.motion_shake_key == code;
+    return bind_action_owns_key(code);
 }
+// In play the game reads its camera every update; in its menus it doesn't
+static bool game_not_playing(void) { return plat_now_ns() - atomic_load(&g_camera_asked_ns) > MENU_MOUSE_CAMERA_NS; }
 static bool in_game_menu(void) {
     extern bool menu_input_captured(void);
     if (!g_settings.mouse_menus || menu_input_captured()) return false;
@@ -265,7 +369,10 @@ void input_set_picture(double vx, double vy, double vw, double vh, double dw, do
     atomic_store(&pic[0], vx), atomic_store(&pic[1], vy), atomic_store(&pic[2], vw), atomic_store(&pic[3], vh);
     atomic_store(&pic[4], dw), atomic_store(&pic[5], dh);
 }
-static void pointer_motion(SDL_Window *w, float x, float y) {
+// real: a move of the hand (not a 1-2 px jitter, nor SDL putting the pointer back when it was freed): only that
+// counts as the pointer having moved. (#252: a resting mouse's jitter, or the pointer put back as the map frees it,
+// kept it "moving" - over "No" in the map's travel question it took the selection, and A did nothing.)
+static void pointer_motion(SDL_Window *w, float x, float y, bool real) {
     int ww = 0, wh = 0, pw = 0, ph = 0;
     if (!w || !SDL_GetWindowSize(w, &ww, &wh) || !SDL_GetWindowSizeInPixels(w, &pw, &ph) || ww <= 0 || wh <= 0) return;
     double px = x * pw / ww, py = y * ph / wh, vw = atomic_load(&pic[2]), vh = atomic_load(&pic[3]);
@@ -274,12 +381,15 @@ static void pointer_motion(SDL_Window *w, float x, float y) {
     if (u < 0 || u > 1 || v < 0 || v > 1) return;
     atomic_store(&pointer_lx, (float)(u * 1280 - 640));
     atomic_store(&pointer_ly, (float)(360 - v * 720));
-    atomic_store(&pointer_moved_ns, plat_now_ns());
+    if (real) atomic_store(&pointer_moved_ns, plat_now_ns());
 }
+static _Atomic bool pointer_pad_last;  // (below)
 // Where the pointer is in the game's layout space, if it moved lately in a menu (a still pointer doesn't take the
-// selection back from the keys / controller)
+// selection back from the keys / controller), and the mouse is the device in use (a controller or key press since
+// hands the menus back to them until the mouse moves again)
 bool input_pointer_layout(float *x, float *y) {
-    if (!in_game_menu() || plat_now_ns() - atomic_load(&pointer_moved_ns) > 400000000ull) return false;
+    if (!in_game_menu() || atomic_load(&pointer_pad_last) || plat_now_ns() - atomic_load(&pointer_moved_ns) > 400000000ull)
+        return false;
     *x = atomic_load(&pointer_lx), *y = atomic_load(&pointer_ly);
     return true;
 }
@@ -288,7 +398,9 @@ bool input_pointer_layout(float *x, float *y) {
 // draws its own pointer regardless (runtime/ui/menu.mm).
 static _Atomic bool pointer_pad_last = true;
 static _Atomic uint64_t pointer_mode_ns;  // when the pointer was last held / freed (the warp back isn't a mouse use)
+static _Atomic uint64_t pointer_used_ns;  // the mouse's last move / click / wheel (#109: idle, the pointer hides)
 static void pointer_note_device(bool is_pad) {
+    if (!is_pad) atomic_store(&pointer_used_ns, plat_now_ns());
     if (atomic_load(&pointer_pad_last) == is_pad) return;
     atomic_store(&pointer_pad_last, is_pad);
     static int lm = -1;
@@ -296,9 +408,16 @@ static void pointer_note_device(bool is_pad) {
     if (lm) LOG("[input] menu pointer: %s\n", is_pad ? "hidden (controller / keys)" : "shown (mouse)");
 }
 // The system pointer shown over the game (runtime/ui/menu.mm): in its menus, where the pointer isn't held, and only
-// while the mouse is the device in use
+// while the mouse is the device in use - moved, clicked or scrolled in the last 3 s. (#109: the game doesn't ask for
+// the camera in a cutscene either, which counts as a menu; the pointer showed over cutscenes.)
+#define POINTER_IDLE_NS 3000000000ull
 bool input_pointer_visible(void) {
-    return !atomic_load(&mouse_held) && !atomic_load(&pointer_pad_last) && in_game_menu();
+    bool v = !atomic_load(&mouse_held) && !atomic_load(&pointer_pad_last) && in_game_menu() &&
+             plat_now_ns() - atomic_load(&pointer_used_ns) < POINTER_IDLE_NS;
+    static int lm = -1, was = -1;
+    if (lm < 0) lm = getenv("ODYSSEY_LOG_MOUSE") != NULL;
+    if (lm && v != was) LOG("[input] game menu pointer %s\n", v ? "visible" : "hidden"), was = v;
+    return v;
 }
 // A wheel notch (0 up, 1 down): one D-pad step in a menu, if the wheel isn't bound to anything
 static void menu_wheel_notch(int down) {
@@ -309,15 +428,32 @@ static uint64_t menu_mouse_bits(void) {
     uint64_t b = 0, now = plat_now_ns();
     for (int i = 0; i < 3; i++) {
         uint8_t *l = &menu_mouse_latch[i];
-        if (!held_key(k_menu_mouse[i].code)) *l = 0;
+        if (!held_key(k_menu_mouse[i].code)) {
+            if (*l == LATCH_MAP) {  // let go on the map: a click warps; the end of a drag does nothing
+                float dx = atomic_load(&pointer_lx) - map_press_x, dy = atomic_load(&pointer_ly) - map_press_y;
+                LOG("[input] map click: %s (held %llu ms, moved %.0f)\n", map_dragging ? "a drag - the map moved" : "travel (A)",
+                    (unsigned long long)((now - map_press_ns) / 1000000), sqrtf(dx * dx + dy * dy));
+                if (!map_dragging) atomic_store(&map_tap_until_ns, now + MAP_TAP_HOLD_NS);
+                map_dragging = false;
+                atomic_store(&map_drag_lx, 0), atomic_store(&map_drag_ly, 0);
+            }
+            *l = 0;
+        }
         else if (!*l) {
             bool focus_click = now - atomic_load(&window_focus_ns) < 300000000ull;
-            extern bool odyssey_map_open(void);  // (runtime/hle/odyssey_pointer.c: on the map a binding stays)
-            bool keep = k_menu_mouse[i].code == BIND_MOUSE_LEFT && mouse_code_bound(BIND_MOUSE_LEFT) && odyssey_map_open();
-            *l = !focus_click && !keep && in_game_menu() ? (uint8_t)(k_menu_mouse[i].bit + 1) : 0xff;
+            extern bool odyssey_map_open(void);  // (runtime/hle/odyssey_pointer.c)
+            *l = focus_click || !in_game_menu() ? 0xff : i == 0 && odyssey_map_open() ? LATCH_MAP : (uint8_t)(k_menu_mouse[i].bit + 1);
+            if (getenv("ODYSSEY_LOG_MOUSE") || (i == 0 && odyssey_map_open()))  // (the map: always - what a click did)
+                LOG("[input] menu mouse %d down: %s (map %d)\n", i, *l == 0xff ? (focus_click ? "the window's focus click: ignored" :
+                    "not a menu") : *l == LATCH_MAP ? "the map's click or drag" : "a menu button", odyssey_map_open());
+            if (*l == LATCH_MAP) {
+                map_press_ns = now, map_dragging = false;
+                map_press_x = atomic_load(&pointer_lx), map_press_y = atomic_load(&pointer_ly);
+            }
         }
-        if (*l && *l != 0xff) b |= 1ull << (*l - 1);
+        if (*l && *l != 0xff && *l != LATCH_MAP) b |= 1ull << (*l - 1);
     }
+    if (now < atomic_load(&map_tap_until_ns)) b |= 1ull << BIND_A;
     static bool test_wheel[2];  // (a test's "key:Wheel Up": a notch when it starts)
     for (int d = 0; d < 2; d++) {
         bool t = test_keys[d ? BIND_WHEEL_DOWN : BIND_WHEEL_UP];
@@ -327,15 +463,26 @@ static uint64_t menu_mouse_bits(void) {
     return b | atomic_load(&menu_wheel_bit);
 }
 static bool menu_mouse_owns(int sc) {
+    if (sc == SDL_SCANCODE_RETURN || sc == SDL_SCANCODE_KP_ENTER) return menu_enter_latch == 1;
     for (int i = 0; i < 3; i++)
         if (k_menu_mouse[i].code == sc) return menu_mouse_latch[i] && menu_mouse_latch[i] != 0xff;
     return false;
 }
 static void recompute_keyboard(void);
 // Every frame: the wheel's queued steps, one at a time (each a press the game sees, however fast the wheel turned)
+static void map_drag_frame(uint64_t now);
 static void menu_mouse_frame(void) {
     static uint64_t until;  // the step's end: held until until - MENU_WHEEL_HOLD_NS, then released until until
     uint64_t now = plat_now_ns();
+    {   // the map's tap: its A let go when its time is up
+        static bool tap_was;
+        bool tap = now < atomic_load(&map_tap_until_ns);
+        if (tap != tap_was) recompute_keyboard();
+        tap_was = tap;
+    }
+    pthread_mutex_lock(&keyboard_lock);  // (the drag's end, on the event thread, isn't overwritten by a last tilt)
+    map_drag_frame(now);
+    pthread_mutex_unlock(&keyboard_lock);
     static int log = -1, was = -1;
     if (log < 0) log = getenv("ODYSSEY_LOG_MOUSE") != NULL;
     if (log) {
@@ -343,25 +490,70 @@ static void menu_mouse_frame(void) {
         if (m != was) LOG("[input] mouse in menus: %s\n", m ? "menu (clicks and wheel are menu buttons)" : "playing");
         was = m;
     }
-    if (until && now < until) {
-        if (atomic_load(&menu_wheel_bit) && now >= until - MENU_WHEEL_HOLD_NS) {
+    // (let go as soon as its time is up, however late this frame comes: it used to be only in a frame between the hold's
+    // end and the step's, so a 100 ms hitch on a wheel notch left Down pressed for good - the Moon list ran to its end
+    // by itself and the pause menu didn't follow the controller, #290)
+    if (until) {
+        if ((atomic_load(&menu_wheel_bit) || atomic_load(&menu_map_zoom)) && now >= until - MENU_WHEEL_HOLD_NS) {
             atomic_store(&menu_wheel_bit, 0);
+            atomic_store(&menu_map_zoom, 0);
             recompute_keyboard();
         }
-        return;
+        if (now < until) return;
     }
     until = 0;
     for (int d = 0; d < 2; d++) {
         int n = atomic_load(&menu_wheel_steps[d]);
         if (n > 0 && atomic_compare_exchange_strong(&menu_wheel_steps[d], &n, n - 1)) {
             if (!in_game_menu()) { atomic_store(&menu_wheel_steps[d], 0); continue; }  // (the menu closed meanwhile)
-            atomic_store(&menu_wheel_bit, 1ull << (d ? BIND_DOWN : BIND_UP));
+            extern bool odyssey_map_open(void);  // (hle/odyssey_pointer.c)
+            // On the map the wheel zooms (#82, #106): the game zooms it with the right stick, up closer
+            if (odyssey_map_open()) atomic_store(&menu_map_zoom, d ? -32767 : 32767);
+            else atomic_store(&menu_wheel_bit, 1ull << (d ? BIND_DOWN : BIND_UP));
             until = now + 2 * MENU_WHEEL_HOLD_NS;
             recompute_keyboard();
             return;
         }
     }
 }
+
+// The map dragged (#130): while the left button is held on the map past a tap, the pointer's speed (layout units a
+// second) is the left stick, the other way round - the map moves with the hand, the cursor over it the other way -,
+// MAP_DRAG_FULL a full tilt (ODYSSEY_MAP_DRAG_FULL overrides). Eased a little, so a hand's jitter doesn't shake it.
+#define MAP_DRAG_FULL 380.0f
+static void map_drag_frame(uint64_t now) {
+    static uint64_t last;
+    static float lx, ly, vx, vy;
+    static float full;
+    if (!full) {
+        const char *f = getenv("ODYSSEY_MAP_DRAG_FULL");
+        full = f && atof(f) > 0 ? (float)atof(f) : MAP_DRAG_FULL;
+    }
+    float x = atomic_load(&pointer_lx), y = atomic_load(&pointer_ly);
+    if (menu_mouse_latch[0] != LATCH_MAP) {
+        last = 0, vx = vy = 0;
+        return;
+    }
+    if (!map_dragging) {
+        float dx = x - map_press_x, dy = y - map_press_y;
+        if (dx * dx + dy * dy > MAP_TAP_MOVE * MAP_TAP_MOVE) map_dragging = true, last = 0;
+        if (!map_dragging) return;
+    }
+    if (!last || now - last > 200000000ull) { last = now, lx = x, ly = y; return; }
+    float dt = (float)((now - last) / 1e9);
+    if (dt < 0.004f) return;
+    float k = fminf(dt / 0.05f, 1);  // (eased over about 50 ms)
+    vx += ((x - lx) / dt - vx) * k, vy += ((y - ly) / dt - vy) * k;
+    last = now, lx = x, ly = y;
+    float tx = -vx / full, ty = -vy / full, r = sqrtf(tx * tx + ty * ty);
+    if (r > 1) tx /= r, ty /= r;
+    atomic_store(&map_drag_lx, (int32_t)lroundf(tx * 32767)), atomic_store(&map_drag_ly, (int32_t)lroundf(ty * 32767));
+    static int lm = -1, n;
+    if (lm < 0) lm = getenv("ODYSSEY_LOG_MOUSE") != NULL;
+    if (lm && n++ % 10 == 0) LOG("[input] map drag: pointer %.0f %.0f, stick %.2f %.2f\n", x, y, tx, ty);
+}
+// The game's menus are on the mouse and keys' own controls now (#130): the prompts show them (nvn/kbprompts.c)
+bool input_menu_controls(void) { return in_game_menu(); }
 
 // The mouse as a stick now (y up): its tilt, up to MOUSE_OVER (several readers in a frame see the same sample)
 static void mouse_tilt(float *ox, float *oy) {
@@ -428,11 +620,25 @@ bool input_mouse_direct(float *dh, float *dv) {
     last = now;
     float cx = atomic_exchange(&mouse_acc_x, 0) / 16.0f, cy = atomic_exchange(&mouse_acc_y, 0) / 16.0f;
     atomic_store(&g_mouse_direct_ns, now);
-    if (stale) return true;
+    // Mouse smoothing (Controls, #123): each update's movement blended with the ones before (an exponential average:
+    // the camera still turns as far in total, the steps between updates are evened out, later by a few updates)
+    static float sx, sy;
+    if (stale) { sx = sy = 0; return true; }
+    float sm = g_settings.mouse_smoothing / 100.0f;
+    if (sm > 0) {
+        sx = sx * sm + cx * (1 - sm), sy = sy * sm + cy * (1 - sm);
+        cx = sx, cy = sy;
+    } else sx = sy = 0;
     float k = MOUSE_DEG_PER_COUNT * g_settings.mouse_sensitivity / 100.0f;
     *dh = -cx * k * (g_settings.mouse_invert_x ? -1 : 1);  // (the game's angle grows to the left)
     *dv = cy * MOUSE_DEG_PER_COUNT * g_settings.mouse_sensitivity_y / 100.0f * (g_settings.mouse_invert_y ? -1 : 1);
     return true;
+}
+// The mouse is turning the camera (held in the window, playing) and nothing else is: the right stick and its keys rest
+bool input_mouse_has_camera(void) {
+    extern bool menu_input_captured(void);
+    if (!(atomic_load(&mouse_held) || (host_test && g_settings.mouse_camera)) || menu_input_captured()) return false;
+    return abs(pad_rx) < 2000 && abs(pad_ry) < 2000 && !key_rx && !key_ry;
 }
 static void mouse_camera_frame(float *ox, float *oy) {
     static uint64_t last;
@@ -450,12 +656,25 @@ static void mouse_camera_frame(float *ox, float *oy) {
         float vx = cx * k * g_settings.mouse_sensitivity * (g_settings.mouse_invert_x ? -1 : 1);
         float vy = -cy * k * g_settings.mouse_sensitivity_y * (g_settings.mouse_invert_y ? -1 : 1);
         float r = sqrtf(vx * vx + vy * vy);
+        static float over = 0;
+        if (!over) { const char *o = getenv("ODYSSEY_MOUSE_OVER"); over = o && atof(o) >= 1 && atof(o) <= 40 ? (float)atof(o) : MOUSE_OVER; }
         if (r >= CAMERA_THRESHOLD) {
-            if (r > MOUSE_OVER) vx *= MOUSE_OVER / r, vy *= MOUSE_OVER / r;
-            fx = vx, fy = vy, cx = cy = 0;
+            if (r > over) {
+                float rest = r - over < MOUSE_CARRY ? r - over : MOUSE_CARRY;  // (tilts carried to the next updates)
+                cx *= rest / r, cy *= rest / r;
+                vx *= over / r, vy *= over / r;
+            } else cx = cy = 0;
+            fx = vx, fy = vy;
         } else fx = fy = 0;  // (kept for the next update)
     }
     *ox = fx, *oy = fy;
+}
+
+// Sherm's aim speed per axis (#165): tools/odyssey_patches.py _sherm_aim calls it from TankStateHack::updateCamera with
+// axis 0 (horizontal) or 1 (vertical); the factor scales the aim's velocity before it is added to the aim's angles.
+float odyssey_sherm_aim(int axis) {
+    int p = axis ? g_settings.sherm_aim_y : g_settings.sherm_aim_x;
+    return (p < 25 ? 25 : p > 400 ? 400 : p) / 100.0f;
 }
 
 // ProjectCameraInput::calcInputStick(this, sead::Vector2f *out) (Odyssey; runtime/hle/hle_symbols.txt): the game's
@@ -474,8 +693,24 @@ void hle__ZNK18ProjectCameraInput14calcInputStickEPN4sead7Vector2IfEE(Cpu *c) {
     mouse_camera_frame(&x, &y);
     float *v = (float *)(uintptr_t)out;
     float stick_x = v[0], stick_y = v[1];
-    v[0] *= g_settings.stick_camera_x / 100.0f * (g_settings.stick_camera_invert_x ? -1 : 1);
-    v[1] *= g_settings.stick_camera_y / 100.0f * (g_settings.stick_camera_invert_y ? -1 : 1);
+    // Stick speed (#111): the game's camera ignores the stick below 0.30 of its reach and turns in proportion to the
+    // part above it, up to its top speed at full tilt (measured: 0.35 -> 11 deg in 2 s, 0.5 -> 43, 0.7 -> 86, 1.0 -> 151;
+    // ODYSSEY_LOG_CAMERA_YAW). Scaling the whole value put 25% under that line (no turning at all) and 150% past full
+    // tilt (no faster). The speed scales the part above 0.30 instead: below 100% the camera turns that much slower at
+    // any tilt; above it, part tilts turn faster (full tilt stays the game's top speed).
+    {
+        const float dz = 0.30f;
+        float m = sqrtf(v[0] * v[0] + v[1] * v[1]);
+        if (m > dz) {
+            float sx = g_settings.stick_camera_x / 100.0f, sy = g_settings.stick_camera_y / 100.0f;
+            float ax = v[0] / m * (dz + sx * (m - dz)), ay = v[1] / m * (dz + sy * (m - dz));
+            float n = sqrtf(ax * ax + ay * ay);
+            if (n > 1.0f) ax /= n, ay /= n;  // (the game's own top speed)
+            v[0] = ax, v[1] = ay;
+        }
+        if (g_settings.stick_camera_invert_x) v[0] = -v[0];
+        if (g_settings.stick_camera_invert_y) v[1] = -v[1];
+    }
     v[0] += x, v[1] += y;
     static int lm = -1, n;
     if (lm < 0) lm = getenv("ODYSSEY_LOG_MOUSE") != NULL;
@@ -491,6 +726,9 @@ void hle__ZNK18ProjectCameraInput14calcInputStickEPN4sead7Vector2IfEE(Cpu *c) {
 // no menu / name entry / installer up, the setting on); otherwise it is free and shown as usual.
 extern bool menu_input_captured(void);  // runtime/ui/menu.mm: overlay menu or name entry up (it has the keys / pad)
 void input_mouse_window(SDL_Window *w) {
+#ifdef _WIN32
+    haptics_apply_pending();
+#endif
     input_cappy_service(input_primary_id());
     bool want = w && g_settings.mouse_camera && !host_test && !menu_input_captured() && SDL_GetKeyboardFocus() == w &&
                 !in_game_menu();  // (in the game's menus the pointer is free: it points at their items)
@@ -507,11 +745,20 @@ void input_mouse_window(SDL_Window *w) {
     if (nlog++ < 8) LOG("[input] mouse camera: pointer %s\n", want ? "held (moves the camera)" : "free");
 }
 
-// Forget held keys (the menu took focus); the gamepad is re-read on its next event.
+// Forget held keys (the menu took focus) and the controller's buttons as the game last had them: a button let go while
+// a menu had the controller never told the game (its release went to the menu). Owner on the Steam Deck, 2026-12-11:
+// back out of Options > PC Settings and it opened again - the A press that opened it was still "held" for the game,
+// and came back as a new press on the PC Settings row when the page closed. What is still held now stays away from
+// the game until it is let go.
 void input_reset(void) {
     memset(keys_down, 0, sizeof keys_down);
     recompute_keyboard();
+    pad_held_back = read_pad_host();
+    atomic_store(&pad_buttons, 0);
+    recompute_pad();
     atomic_store(&pending_presses, 0);
+    atomic_store(&shake_pad_down, false);
+    atomic_store(&walk_pad_down, false);
     input_cappy_reset_presses();
     mouse_forget();
 }
@@ -574,12 +821,14 @@ static void note_style(void) {
         const char *e = getenv("ODYSSEY_PAD_STYLE");
         env = !e ? -1 : !strcmp(e, "dual") ? 4 : 1;
     }
-    uint32_t st = env >= 0 ? (uint32_t)env
+    // (Controls > Controller type, #145: Two Joy-Cons for the down throw and the Joy-Con pictures with any controller)
+    uint32_t st = env >= 0 ? (uint32_t)env : g_settings.controller_style == 2 ? 4u : g_settings.controller_style == 1 ? 1u
                 : pad && SDL_GetGamepadType(pad) == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_PAIR ? 4u : 1u;
     if (st == atomic_exchange(&pad_style, st)) return;
     LOG("[input] the game sees %s\n", st == 4 ? "a pair of Joy-Cons" : "a Pro Controller");
     input_cappy_style_changed();
 }
+void input_controller_style_changed(void) { note_style(); }  // (the menu, Controller type)
 static void note_family(void) {
     int f = input_controller_family(pad);
     if (f != pad_family) LOG("[input] button prompts: %s controller\n", f == 1 ? "Xbox" : f == 2 ? "PlayStation" : "Nintendo / other");
@@ -625,6 +874,19 @@ static struct {
          .gate.last = {[2] = -1, [9] = 1, [13] = 1, [17] = 1}};
 
 #define MOTION_TICK_NS 5000000ull  // (200 Hz, as the Switch's)
+// The Shake button / key shaking now (or a homing throw's short shake). While it does, the motion states come from the
+// game's clock alone, 200 a second as without a gyro: with a gyro controller they came at the sensor's clock, in its
+// Bluetooth bursts, mixed with the game's clock whenever the sensor went quiet for 20 ms - one counter flipped the shake
+// every third state of either, so the 15 ms rhythm the game takes for a spin came out uneven (#204: the spin 20% of the
+// time; #168: holding it rolled less and less). Without a gyro (the clock that worked) nothing changes.
+static _Atomic uint64_t flick_inject_until_ns;  // (the spin throw button: a sideways flick until then - motion_push)
+static _Atomic uint64_t upflick_inject_until_ns;  // (the up throw button: an upward flick until then)
+static _Atomic uint64_t downflick_inject_until_ns;  // (the down throw button: a downward flick until then)
+static bool shake_held(uint64_t now) {
+    return (!g_settings.shake_homing && (atomic_load(&shake_pad_down) || bound_key(g_settings.motion_shake_key))) ||
+           now < atomic_load(&shake_inject_until_ns) || now < atomic_load(&flick_inject_until_ns) ||
+           now < atomic_load(&upflick_inject_until_ns) || now < atomic_load(&downflick_inject_until_ns);
+}
 // One 5 ms state into the history (motion_lock held): the readings now, through the menu gate, or the shake
 static void motion_push(uint64_t now) {
     float f[18] = {0};
@@ -644,7 +906,22 @@ static void motion_push(uint64_t now) {
         }
         memcpy(f + 3, mot.gyro, 12);
         memcpy(f + 6, mot.angle, 12);
-        memcpy(f + 9, mot.dir, 36);
+        // The direction as nn::hid has it: its rows the controller's X, Y and Z axes in the world - the transpose of
+        // mot.dir (controller -> world: its columns are those axes, as rotate_dir turns it and the gravity correction
+        // reads it). It was handed over as it is, the opposite rotation: through binoculars the view turned left when
+        // the controller turned right (#53). Savage Wind Recomp (MIT; BOTW's motion aiming through the same nn::hid
+        // states, motion.c fill: dir[i][k] = m[k][i]) hands it over transposed, and its aiming works.
+        // ODYSSEY_MOTION_DIR_ROWS=0: as before (untransposed).
+        static int rows = -1;
+        if (rows < 0) { const char *e = getenv("ODYSSEY_MOTION_DIR_ROWS"); rows = !e || atoi(e) != 0; }
+        if (rows) {
+            for (int i = 0; i < 3; i++)
+                for (int k = 0; k < 3; k++) f[9 + i * 3 + k] = mot.dir[k * 3 + i];
+        } else memcpy(f + 9, mot.dir, 36);
+        // (an identity direction means "no data" to the game - Savage Wind: lying exactly flat and facing ahead, turn it
+        // a hair)
+        if (f[9] == 1 && f[13] == 1 && f[17] == 1 && !f[10] && !f[11] && !f[12] && !f[14] && !f[15] && !f[16])
+            f[10] = 1e-6f, f[12] = -1e-6f;
         // Left and right the other way round, as one consistent mirror (#53): looking around through binoculars turned
         // the view left when the controller turned right - up and down were right (the owner's Steam Deck 2026-11-19,
         // and the reporter's DualSense and Direwolf 3). Invert gyro Y fixed the direction but felt jerky: flipping one
@@ -688,11 +965,58 @@ static void motion_push(uint64_t now) {
     // The shake button / key (Controls: Shake button, Shake key - #39, #27): while held, the controller is shaken hard
     // up and down (+-3.5 G, the direction flipping every 15 ms) - the game's motion cap throw, spin and shake moves -
     // with or without a gyro, and with Motion controls off.
-    bool held = atomic_load(&shake_pad_down) || bound_key(g_settings.motion_shake_key);
+    // (Homing throw - Controls, shake_homing, #137: the button and key don't shake by themselves; fill_state throws
+    // Cappy and then asks for a short shake here, which with Cappy out is the homing attack)
+    bool held = shake_held(now);
     if (held && !menu_input_captured()) {
+        // The game's motion (al::JoyPadAccelPoseAnalyzer, 1.0.0 0x8656e0): a swing is the acceleration's rise, gravity
+        // taken out through the controller's pose; its direction - which throw it is - is the turn rate averaged over
+        // six states, (-y, -x) turned by the pose's roll (calcHistory 0x864b80, PlayerInput::getSwingThrowDir /
+        // isThrowTypeLeftRight / isThrowTypeRolling): a turn about y is sideways (the spin throw), about x up / down,
+        // none at all a plain throw. The shake turned about z only, its sign flipping every 15 ms - a direction of zero:
+        // mostly plain throws, a spin only when the real gyro's noise tipped it (#204, #145), and the real pose (how the
+        // controller was held) turned it into an up throw. Now the pose is held at rest while it shakes, and the spin
+        // throw button flicks: the same shake (the swing), turning steadily about y.
+        // (the Shake button: a shake again - up and down, turning about z, no direction - as before 1.0.10. 1.0.10-1.2.0
+        // gave it the spin throw's sideways turn, and held, that turn read as one long swing: one roll or one throw per
+        // press instead of a roll after roll while held (#168), and it did what the Spin throw button does (#145, #204).
+        // The spin throw is the Spin throw button's. ODYSSEY_SHAKE_FLICK=1: the Shake button turns sideways, as 1.0.10.)
+        static int shake_flick = -1;
+        if (shake_flick < 0) shake_flick = getenv("ODYSSEY_SHAKE_FLICK") && atoi(getenv("ODYSSEY_SHAKE_FLICK"));
+        bool flick = now < atomic_load(&flick_inject_until_ns) || shake_flick;
+        // (the up throw button, #145: the same swing turning about x - up / down; ODYSSEY_UP_TURN=<rate>: its rate, tests)
+        static float up_turn = 0;
+        if (up_turn == 0) up_turn = getenv("ODYSSEY_UP_TURN") ? (float)atof(getenv("ODYSSEY_UP_TURN")) : 4.0f;  // (tested: +4 Cappy straight up; -4 a spin)
+        // (the down throw button: the other way about x - the game's down throw, from two Joy-Cons only: tested,
+        // -4 with ODYSSEY_PAD_STYLE=dual threw Cappy down to roll on the ground; as a Pro Controller, a spin)
+        bool downflick = now < atomic_load(&downflick_inject_until_ns);
+        bool upflick = !downflick && now < atomic_load(&upflick_inject_until_ns);
+        // (1.2.5's shake, kept: a 30 ms turn before the shake's rise, then stillness - tried for #204 on 2026-12-06 -
+        // left in-air presses with no throw at all, keyboard and gyro alike; the game reads a turn before the rise as
+        // the swing's end. Measure any change here with 3+ runs of the spin test: see the motion-swing notes.)
         bool flip = (mot.shake_ticks++ / 3) & 1;
         f[0] = 0, f[1] = flip ? 3.5f : -3.5f, f[2] = -1;
-        f[3] = 0, f[4] = 0, f[5] = flip ? 1.5f : -1.5f;
+        f[3] = upflick ? up_turn : downflick ? -up_turn : 0, f[4] = upflick || downflick ? 0 : flick ? 4.0f : 0,
+        f[5] = upflick || downflick || flick ? 0 : flip ? 1.5f : -1.5f;
+        // (Tests for #204 / #168 - the Spin throw button with a gyro controller gives fewer spins than the keyboard:
+        // ODYSSEY_SHAKE_KEEP_POSE=1 keeps the controller's real pose while it shakes, where the level one below replaces
+        // it - a flat controller reads (-1, -1, 1) as the game has it, so the pose turns half a turn as the swing begins -
+        // with the turn angles at 0 (ODYSSEY_SHAKE_ZERO_ANGLE=0: the angles kept). Not on by default: measured
+        // 2026-12-04 with ODYSSEY_MOTION_TEST's flat pad, the Spin throw key 10 times at 60 FPS, single runs vary too much
+        // to tell - the real pose 3, 3, 3, 7 and 8 spins, the level one 3 and 6, the keyboard 8 to 9; at 120 FPS 9 either
+        // way. The motion the game got was the same in good and bad runs (ODYSSEY_LOG_SIXAXIS=1); what differed was frame
+        // pacing - frames of 33 ms that hand the game 7 states at once.)
+        static int keep_pose = -1;
+        if (keep_pose < 0) keep_pose = getenv("ODYSSEY_SHAKE_KEEP_POSE") && atoi(getenv("ODYSSEY_SHAKE_KEEP_POSE")) != 0;
+        bool keep = keep_pose != 0;
+        static int zero_angle = -1;
+        if (zero_angle < 0) zero_angle = !getenv("ODYSSEY_SHAKE_ZERO_ANGLE") || atoi(getenv("ODYSSEY_SHAKE_ZERO_ANGLE")) != 0;
+        if (keep && zero_angle) f[6] = f[7] = f[8] = 0;
+        if (!keep) {
+            f[6] = f[7] = f[8] = 0;
+            for (int i = 0; i < 9; i++) f[9 + i] = i % 4 == 0 ? 1.0f : 0.0f;
+            f[10] = 1e-6f, f[12] = -1e-6f;  // (exactly the identity reads as "no data": see above)
+        }
     } else mot.shake_ticks = 0;
     mot.hist_head = (mot.hist_head + 1) % 32;
     memcpy(mot.hist[mot.hist_head].f, f, sizeof f);
@@ -729,6 +1053,7 @@ int input_motion_calibration(void) {
 }
 
 static void motion_open(void) {
+    if (motion_src_id == DSU_JOYSTICK_ID) return;  // don't clobber an active DSU motion stream on pad events (#156)
     bool a = false, g = false;
     SDL_Gamepad *src = pad;
     // (Steam's virtual controller: it lists a gyro and an accelerometer but sends zeros - the owner's Deck 2026-11-19)
@@ -772,9 +1097,63 @@ static void motion_open(void) {
     if (pad) LOG("[input] motion: %s%s%s\n", a ? "accelerometer" : "", a && g ? " and " : "", g ? "gyro" : a ? "" : "none on this controller");
 }
 
+// A rotation of the orientation by w (radians) about each axis: R' = R * exp([w]x) (Rodrigues), kept orthonormal
+static void rotate_dir(float *R, const float w[3]) {
+    float th = sqrtf(w[0] * w[0] + w[1] * w[1] + w[2] * w[2]);
+    if (th < 1e-9f) return;
+    float k[3] = {w[0] / th, w[1] / th, w[2] / th}, c = cosf(th), s = sinf(th), t = 1 - c;
+    float M[9] = {t * k[0] * k[0] + c,        t * k[0] * k[1] - s * k[2], t * k[0] * k[2] + s * k[1],
+                  t * k[0] * k[1] + s * k[2], t * k[1] * k[1] + c,        t * k[1] * k[2] - s * k[0],
+                  t * k[0] * k[2] - s * k[1], t * k[1] * k[2] + s * k[0], t * k[2] * k[2] + c};
+    float o[9];
+    for (int i = 0; i < 3; i++)
+        for (int j = 0; j < 3; j++) o[i * 3 + j] = R[i * 3] * M[j] + R[i * 3 + 1] * M[3 + j] + R[i * 3 + 2] * M[6 + j];
+    for (int i = 0; i < 3; i++) {  // (Gram-Schmidt on the rows)
+        float *a = o + i * 3;
+        for (int j = 0; j < i; j++) {
+            float *b = o + j * 3, d = a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+            for (int q = 0; q < 3; q++) a[q] -= d * b[q];
+        }
+        float n = sqrtf(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]);
+        if (n > 1e-6f) for (int q = 0; q < 3; q++) a[q] /= n;
+    }
+    memcpy(R, o, sizeof o);
+}
+
+// Motion from a DSU server (#156, hle/dsu.c): its samples arrive as sensor events from DSU_JOYSTICK_ID. The first one
+// makes it the motion source (the controller's own sensors switched off); SDL_SENSOR_INVALID from it (the server quiet
+// for a second, or the setting off) gives the controller's own back (motion_open).
+static void motion_use_dsu(void) {
+    if (motion_src_id && motion_src_id != DSU_JOYSTICK_ID) {
+        SDL_Gamepad *g = SDL_GetGamepadFromID(motion_src_id);
+        if (g) SDL_SetGamepadSensorEnabled(g, SDL_SENSOR_ACCEL, false), SDL_SetGamepadSensorEnabled(g, SDL_SENSOR_GYRO, false);
+    }
+    motion_src_id = DSU_JOYSTICK_ID;
+    pthread_mutex_lock(&motion_lock);
+    mot.on = true;
+    memset(mot.accel, 0, sizeof mot.accel);
+    mot.accel[2] = -1;
+    memset(mot.gyro, 0, sizeof mot.gyro);
+    memset(mot.angle, 0, sizeof mot.angle);
+    static const float id[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+    memcpy(mot.dir, id, sizeof id);
+    mot.gyro_ns = 0;
+    motion_gate_init(&mot.gate);
+    mot.filter.ready = false;
+    memset(&mot.bias, 0, sizeof mot.bias);
+    memcpy(mot.bias.bias, g_settings.motion_gyro_bias, sizeof mot.bias.bias);
+    motion_gate_settle(&mot.gate, plat_now_ns());
+    mot.has_gyro = true;
+    memset(mot.err_i, 0, sizeof mot.err_i);
+    mot.tick_sensor_ns = 0;
+    pthread_mutex_unlock(&motion_lock);
+    LOG("[input] motion: from the DSU server\n");
+}
+
 static void motion_event(const SDL_GamepadSensorEvent *e) {
-    if (!pad || !motion_src_id || motion_src_id != e->which) return;
-    if (e->sensor == SDL_SENSOR_ACCEL && motion_src_id != SDL_GetGamepadID(pad) && !e->data[0] && !e->data[1] && !e->data[2])
+    bool dsu = e->which == DSU_JOYSTICK_ID;
+    if ((!pad && !dsu) || !motion_src_id || motion_src_id != e->which) return;
+    if (!dsu && e->sensor == SDL_SENSOR_ACCEL && motion_src_id != SDL_GetGamepadID(pad) && !e->data[0] && !e->data[1] && !e->data[2])
         steam_deck_imu_on();  // (the Deck's own controller under Steam Input, its sensor switched off by Steam)
     const float G = SDL_STANDARD_GRAVITY, TURN = 6.28318531f;
     pthread_mutex_lock(&motion_lock);
@@ -813,14 +1192,13 @@ static void motion_event(const SDL_GamepadSensorEvent *e) {
             float w[3] = {mot.gyro[0] * TURN, mot.gyro[1] * TURN, mot.gyro[2] * TURN};  // rad/s
             for (int i = 0; i < 3; i++) mot.angle[i] += mot.gyro[i] * dt;
             // Orientation drift corrected by gravity (a Mahony filter): where the orientation says gravity is, in the
-            // controller's axes, against where the accelerometer feels it; their cross
-            // product turns the orientation towards it. Integrate in seconds so correction does not grow with
-            // the controller's sample rate. Only correct near 1 G (not during a shake).
+            // controller's axes (R^T (0, 0, -1): -the third row), against where the accelerometer feels it; their cross
+            // product turns the orientation towards it. Integrate in seconds so correction does not grow with the
+            // controller's sample rate. Only correct near 1 G (not during a shake).
             float an = sqrtf(mot.accel[0] * mot.accel[0] + mot.accel[1] * mot.accel[1] + mot.accel[2] * mot.accel[2]);
             if (an > 0.75f && an < 1.25f) {
                 float a[3] = {mot.accel[0] / an, mot.accel[1] / an, mot.accel[2] / an};
-                float v[3];
-                motion_gravity(mot.dir, v);
+                float v[3] = {-mot.dir[6], -mot.dir[7], -mot.dir[8]};
                 float err[3] = {a[1] * v[2] - a[2] * v[1], a[2] * v[0] - a[0] * v[2], a[0] * v[1] - a[1] * v[0]};
                 float en = err[0] * err[0] + err[1] * err[1] + err[2] * err[2];
                 for (int i = 0; i < 3; i++) {
@@ -831,14 +1209,17 @@ static void motion_event(const SDL_GamepadSensorEvent *e) {
                 }
             } else memset(mot.err_i, 0, sizeof mot.err_i);  // don't carry correction through a shake
             for (int i = 0; i < 3; i++) w[i] *= dt;
-            motion_rotate_direction(mot.dir, w);
+            rotate_dir(mot.dir, w);
         }
         mot.gyro_ns = t;
         // the 200 Hz history at the sensor's clock: the states due up to this sample, with what it reads
         if (!mot.tick_sensor_ns ||
             (t < mot.tick_sensor_ns ? mot.tick_sensor_ns - t > MOTION_TICK_NS : t - mot.tick_sensor_ns > 100000000ull))
             mot.tick_sensor_ns = t;
-        for (int n = 0; mot.tick_sensor_ns <= t && n < 32; n++, mot.tick_sensor_ns += MOTION_TICK_NS) motion_push(host_now);
+        // (while the Shake button / key shakes, the states come from the game's clock alone - hid_sixaxis_states, as
+        // without a gyro: see shake_held)
+        if (shake_held(host_now)) mot.tick_sensor_ns = t;
+        else for (int n = 0; mot.tick_sensor_ns <= t && n < 32; n++, mot.tick_sensor_ns += MOTION_TICK_NS) motion_push(host_now);
     }
     static int log = -1;  // ODYSSEY_LOG_MOTION=1: the readings once a second
     static uint64_t logged;
@@ -903,15 +1284,56 @@ HLE_FUNC("_ZN2nn3hid22GetSixAxisSensorStatesEPNS0_18SixAxisSensorStateEiRKNS0_19
     mot.last_read_ns = now;
     // No sensor sending (no gyro, the motion setting off, a still controller's quiet sensor): the 5 ms states at the
     // game's own clock since the last one (at most the 16 it reads)
-    bool sensor_live = live && mot.has_gyro && mot.last_push_ns && now - mot.last_push_ns < 20000000ull;
+    // (A Switch 2 controller over Bluetooth sends a report every 8-30 ms, by the link Windows gives it, often a few
+    // in one burst: within 20 ms these states were filled at the game's clock between its reports, a repeat of the
+    // last reading, and aiming with it stuttered. Its reports carry their own times, so it gets 60 ms.)
+    uint64_t live_ns = motion_src_id && switch2_owns(motion_src_id) ? 60000000ull : 20000000ull;
+    bool shaking = shake_held(now);
+    bool sensor_live = live && mot.has_gyro && mot.last_push_ns && now - mot.last_push_ns < live_ns && !shaking;
     if (!sensor_live) {
-        uint64_t due = mot.last_push_ns && now > mot.last_push_ns ? (now - mot.last_push_ns) / MOTION_TICK_NS : 1;
+        uint64_t prev = mot.last_push_ns;
+        uint64_t due = prev && now > prev ? (now - prev) / MOTION_TICK_NS : 1;
+        bool gap = due > 16;
         if (due > 16) due = 16;
+        if (shaking && due > 3) due = 3;  // cap synthetic shake batch to one half-phase so 33 ms frames don't self-cancel (#168/#204)
         if (!due && !mot.hist_n) due = 1;
         for (uint64_t i = 0; i < due; i++) motion_push(now);
+        // (the rest of a 5 ms step carried to the next read: #185 - set to now, it was dropped at every read, and the
+        // states came at 180 a second at 60 FPS, 144 at 144 FPS and fewer still above: the shake key's 15 ms flips
+        // (motion_push) slowed with the frame rate until the game no longer took them for a spin throw - reliable only
+        // capped at 30 FPS. Now 200 a second at any frame rate, as the Switch's.)
+        if (prev && due && !gap && now > prev) mot.last_push_ns = prev + due * MOTION_TICK_NS;
+        static int lr = -1;  // ODYSSEY_LOG_MOTION_RATE=1: the states made a second (200: the Switch's rate)
+        static uint64_t lr_t0, lr_n;
+        if (lr < 0) lr = getenv("ODYSSEY_LOG_MOTION_RATE") != NULL;
+        if (lr) {
+            lr_n += due;
+            if (!lr_t0) lr_t0 = now;
+            else if (now - lr_t0 >= 2000000000ull) {
+                LOG("[input] motion states without a sensor: %.0f a second\n", lr_n * 1e9 / (double)(now - lr_t0));
+                lr_t0 = now, lr_n = 0;
+            }
+        }
     }
     // newest first, as many as asked for and kept
     int want = (int)c->x[1], n = want < mot.hist_n ? want : mot.hist_n;
+    {   // ODYSSEY_LOG_SIXAXIS=1 (tests): the motion states the game gets, from 300 ms before a Spin throw flick to after it
+        static int lg = -1;
+        static uint64_t last_s;
+        if (lg < 0) lg = getenv("ODYSSEY_LOG_SIXAXIS") != NULL;
+        uint64_t fl = atomic_load(&flick_inject_until_ns);
+        if (lg && fl && now + 300000000ull > fl && now < fl + 300000000ull) {
+            for (int i = n - 1; i >= 0; i--) {
+                int k = (mot.hist_head - i + 32) % 32;
+                if (mot.hist[k].sampling <= last_s) continue;
+                last_s = mot.hist[k].sampling;
+                const float *f = mot.hist[k].f;
+                LOG("[sixaxis] t%+.0f s%llu a %.2f %.2f %.2f w %.2f %.2f %.2f dir %.2f %.2f %.2f live %d\n",
+                    ((double)now - (double)fl) / 1e6, (unsigned long long)mot.hist[k].sampling, f[0], f[1], f[2], f[3], f[4], f[5],
+                    f[9], f[13], f[17], (int)sensor_live);
+            }
+        }
+    }
     for (int i = 0; i < n; i++) {
         uint8_t *o = s + 0x60 * i;
         int k = (mot.hist_head - i + 32) % 32;
@@ -952,9 +1374,20 @@ HLE_FUNC("_ZN2nn3hid22GetSixAxisSensorStatesEPNS0_18SixAxisSensorStateEiRKNS0_19
 // The active controller: the first one found, then whichever one a button was last pressed on (a second controller
 // takes over at its first press; its icons and motion follow)
 static void use_pad(SDL_Gamepad *p) {
-    if (!p || p == pad || SDL_GetGamepadID(p) == input_cappy_id() || motion_only_id(SDL_GetGamepadID(p))) return;
+    if (!p || p == pad || SDL_GetGamepadID(p) == input_cappy_id() || input_cappy_waits_for(SDL_GetGamepadID(p)) ||
+        motion_only_id(SDL_GetGamepadID(p))) return;
+    SDL_GamepadType gt = SDL_GetGamepadType(p);
+    bool fine = gt == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO || gt == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_LEFT ||
+                gt == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_RIGHT || gt == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_PAIR ||
+                gt == SDL_GAMEPAD_TYPE_PS5;
+    pthread_mutex_lock(&pad_rumble_lock);
+#ifdef _WIN32
+    if (!haptics_shutdown) dualsense_haptics_set_pad(p);
+#endif
     pad = p;
+    atomic_store(&pad_is_fine, fine);
     atomic_store(&primary_id, SDL_GetGamepadID(p));
+    pthread_mutex_unlock(&pad_rumble_lock);
     LOG("[input] gamepad: %s (%04x:%04x%s)\n", SDL_GetGamepadName(pad), SDL_GetGamepadVendor(pad), SDL_GetGamepadProduct(pad),
         SDL_GetGamepadSteamHandle(pad) ? ", Steam Input" : "");
     if (steam_motion_unhidden) {  // (what SDL lists: Steam's virtual controller and the Deck's own)
@@ -969,13 +1402,52 @@ static void use_pad(SDL_Gamepad *p) {
     motion_open();
 }
 
-void input_cappy_test_primary(uint32_t id) { use_pad(SDL_GetGamepadFromID(id)); }
+void input_take_pad(uint32_t id) { use_pad(SDL_GetGamepadFromID(id)); }
+
+// (input_players.c, event thread) The controller Cappy gets when the game starts two players and none was picked in
+// Controls: one Mario isn't using, or Mario's own while Mario plays on the keyboard. The only controller, in use, stays
+// Mario's (a Steam Deck has no keyboard to fall back on).
+uint32_t input_pick_cappy_pad(void) {
+    uint32_t mario = input_primary_id(), found = 0;
+    int n = 0;
+    SDL_JoystickID *ids = SDL_GetGamepads(&n);
+    for (int i = 0; i < n && !found; i++) if (ids[i] != mario && !motion_only_id(ids[i])) found = ids[i];
+    SDL_free(ids);
+    return found ? found : kbprompts_on_keyboard() ? mario : 0;
+}
+
+// (input_players.c, event thread) Mario's controller given to Cappy: Mario plays on the keyboard, or on another
+// controller if one is connected (#286: one player on the keyboard, the other on the only controller). The SDL handle
+// stays open: Cappy opens its own.
+void input_release_pad_for_cappy(uint32_t id) {
+    if (!pad || SDL_GetGamepadID(pad) != id) return;
+    pthread_mutex_lock(&pad_rumble_lock);
+#ifdef _WIN32
+    dualsense_haptics_set_pad(NULL);
+#endif
+    SDL_RumbleGamepad(pad, 0, 0, 0);
+    pad = NULL;
+    atomic_store(&pad_is_fine, false);
+    atomic_store(&primary_id, 0);
+    pthread_mutex_unlock(&pad_rumble_lock);
+    atomic_store(&shake_pad_down, false);
+    int n = 0;
+    SDL_JoystickID *ids = SDL_GetGamepads(&n);
+    for (int i = 0; i < n && !pad; i++) if (ids[i] != id) use_pad(SDL_GetGamepadFromID(ids[i]));
+    SDL_free(ids);
+    LOG("[input] Mario's controller goes to Cappy: Mario plays on %s\n", pad ? SDL_GetGamepadName(pad) : "the keyboard");
+    if (!pad) { note_family(); motion_open(); }
+    recompute_pad();
+}
 
 void input_handle_event(const SDL_Event *e) {
+    dsu_start();  // (the DSU client's thread, once: it waits while the setting is off)
     if (input_cappy_event(e)) return;
     static bool scanned;  // pads present at startup: their ADDED event may have gone to the start screen's loop
     if (!scanned) {
         scanned = true;
+        switch2_start();  // Switch 2 controllers over Bluetooth (settings.ini `switch2`): virtual gamepads, from their own thread
+        xinput_fallback_start();  // (Windows: an XInput controller SDL doesn't list - a streaming host's virtual one)
         int n = 0;
         SDL_JoystickID *ids = SDL_GetGamepads(&n);
         for (int i = 0; i < n; i++) {
@@ -1010,22 +1482,35 @@ void input_handle_event(const SDL_Event *e) {
         break;
     case SDL_EVENT_GAMEPAD_REMOVED:
         if (pad && SDL_GetGamepadID(pad) == e->gdevice.which) {
+            pthread_mutex_lock(&pad_rumble_lock);
+#ifdef _WIN32
+            dualsense_haptics_set_pad(NULL);
+#endif
             SDL_CloseGamepad(pad);
             pad = NULL;
+            atomic_store(&pad_is_fine, false);
             atomic_store(&primary_id, 0);
+            pthread_mutex_unlock(&pad_rumble_lock);
+            atomic_store(&shake_pad_down, false);  // (its Shake button held as it went: no release comes - shook on)
             int n = 0;  // (another one still connected takes over)
             SDL_JoystickID *ids = SDL_GetGamepads(&n);
             for (int i = 0; i < n && !pad; i++) if (ids[i] != e->gdevice.which) use_pad(SDL_GetGamepadFromID(ids[i]));
             SDL_free(ids);
             if (!pad) { note_family(); motion_open(); }
         } else {
+            pthread_mutex_lock(&pad_rumble_lock);
             SDL_Gamepad *p = SDL_GetGamepadFromID(e->gdevice.which);
             if (p) SDL_CloseGamepad(p);
+            pthread_mutex_unlock(&pad_rumble_lock);
             if (e->gdevice.which == motion_src_id) motion_open();
         }
         recompute_pad();
         break;
     case SDL_EVENT_GAMEPAD_SENSOR_UPDATE:
+        if (e->gsensor.which == DSU_JOYSTICK_ID) {  // (hle/dsu.c)
+            if (e->gsensor.sensor == SDL_SENSOR_INVALID) { if (motion_src_id == DSU_JOYSTICK_ID) { motion_src_id = 0; motion_open(); } break; }
+            if (motion_src_id != DSU_JOYSTICK_ID) motion_use_dsu();
+        }
         motion_event(&e->gsensor);
         break;
     case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
@@ -1037,14 +1522,38 @@ void input_handle_event(const SDL_Event *e) {
         if (pad && SDL_GetGamepadID(pad) == e->gbutton.which) {
             uint64_t buttons = 0;
             for (int i = 0; i < BIND_PAD_COUNT; i++)
-                if (g_bind_pad[i] == e->gbutton.button) buttons |= 1ull << i;
+                if (g_bind_pad[i] == e->gbutton.button && !bind_action_owns_pad(e->gbutton.button)) buttons |= 1ull << i;
             latch_presses(buttons);
+            // (an extra action's button: its press, caught even if released before the game's next read)
+            if (e->gbutton.button == g_settings.spin_pad) atomic_store(&spin_pad_pressed, true);
+            if (e->gbutton.button == g_settings.shot_pad) atomic_store(&shot_pad_pressed, true);
+            if (e->gbutton.button == g_settings.up_pad) atomic_store(&up_pad_pressed, true);
+            if (e->gbutton.button == g_settings.down_pad) atomic_store(&down_pad_pressed, true);
         }
         // Fall through to refresh the live state and sticks.
     case SDL_EVENT_GAMEPAD_AXIS_MOTION: case SDL_EVENT_GAMEPAD_BUTTON_UP:
         if (e->type == SDL_EVENT_GAMEPAD_AXIS_MOTION && abs(e->gaxis.value) > 16000)
             kbprompts_note_device(false), pointer_note_device(true);
         recompute_pad();
+        if (pad) {
+            // Rising-edge detection for triggers bound to Spin / Up / Down / Screenshot actions (20413c8 miss)
+            static bool prev_lt, prev_rt;
+            bool lt = SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) > 16000;
+            bool rt = SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) > 16000;
+            if (lt && !prev_lt) {
+                if (g_settings.spin_pad == PADB_LTRIGGER) atomic_store(&spin_pad_pressed, true);
+                if (g_settings.shot_pad == PADB_LTRIGGER) atomic_store(&shot_pad_pressed, true);
+                if (g_settings.up_pad == PADB_LTRIGGER) atomic_store(&up_pad_pressed, true);
+                if (g_settings.down_pad == PADB_LTRIGGER) atomic_store(&down_pad_pressed, true);
+            }
+            if (rt && !prev_rt) {
+                if (g_settings.spin_pad == PADB_RTRIGGER) atomic_store(&spin_pad_pressed, true);
+                if (g_settings.shot_pad == PADB_RTRIGGER) atomic_store(&shot_pad_pressed, true);
+                if (g_settings.up_pad == PADB_RTRIGGER) atomic_store(&up_pad_pressed, true);
+                if (g_settings.down_pad == PADB_RTRIGGER) atomic_store(&down_pad_pressed, true);
+            }
+            prev_lt = lt; prev_rt = rt;
+        }
         {   // the shake button (Controls: "Shake button"): held -> the game sees a shaken controller (hid_sixaxis_states)
             int b = g_settings.motion_shake_pad;
             bool down = false;
@@ -1055,14 +1564,27 @@ void input_handle_event(const SDL_Event *e) {
             }
             atomic_store(&shake_pad_down, down);
         }
+        {   // the walk modifier's button (Controls: "Walk (hold)"), the same way: a trigger counts past a half pull
+            int b = g_settings.walk_pad;
+            bool down = false;
+            if (pad && b >= 0) {
+                if (b == PADB_LTRIGGER) down = SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) > 16000;
+                else if (b == PADB_RTRIGGER) down = SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) > 16000;
+                else if (b < SDL_GAMEPAD_BUTTON_COUNT) down = SDL_GetGamepadButton(pad, (SDL_GamepadButton)b);
+            }
+            atomic_store(&walk_pad_down, down);
+        }
         break;
     case SDL_EVENT_MOUSE_MOTION:
         if (!mouse_held) {
-            pointer_motion(SDL_GetWindowFromID(e->motion.windowID), e->motion.x, e->motion.y);
             // a real move (not a jitter, nor SDL putting the pointer back when it was freed): the mouse is in use
-            if (fabsf(e->motion.xrel) + fabsf(e->motion.yrel) > 2 &&
-                plat_now_ns() - atomic_load(&pointer_mode_ns) > 150000000ull)
-                pointer_note_device(false);
+            bool real = fabsf(e->motion.xrel) + fabsf(e->motion.yrel) > 2 &&
+                        plat_now_ns() - atomic_load(&pointer_mode_ns) > 150000000ull;
+            if (real) pointer_note_device(false);  // (first: the pointer is then the device in use as it moves)
+            // ... and in the game's menus the prompts are the mouse's (#130: a Deck touchpad moving the pointer on the
+            // map showed the controller's Warp button, not the click's; a click or a pad button changes them as before)
+            if (real && in_game_menu()) kbprompts_note_device(true);
+            pointer_motion(SDL_GetWindowFromID(e->motion.windowID), e->motion.x, e->motion.y, real);
         }
         if (mouse_held) {
             mouse_add(e->motion.xrel, e->motion.yrel);
@@ -1087,12 +1609,13 @@ void input_handle_event(const SDL_Event *e) {
             pointer_note_device(false);
         }
         break;
-    case SDL_EVENT_WINDOW_FOCUS_LOST:
-        input_reset();
+    case SDL_EVENT_WINDOW_FOCUS_LOST: case SDL_EVENT_WINDOW_FOCUS_GAINED: {
+        static int nlog;  // (a focus change drops held keys and makes the next click a focus click: logged, it explains a lost press)
+        if (nlog++ < 40) LOG("[input] window focus %s\n", e->type == SDL_EVENT_WINDOW_FOCUS_LOST ? "lost" : "gained");
+        if (e->type == SDL_EVENT_WINDOW_FOCUS_LOST) input_reset();
+        else atomic_store(&window_focus_ns, plat_now_ns());  // (the click that brings the window to the front isn't a menu press)
         break;
-    case SDL_EVENT_WINDOW_FOCUS_GAINED:  // (the click that brings the window to the front isn't a menu press)
-        atomic_store(&window_focus_ns, plat_now_ns());
-        break;
+    }
     }
 }
 
@@ -1111,6 +1634,8 @@ static _Atomic int32_t script_lx, script_ly, script_rx, script_ry;
 //   entry first like a player's typing; "{Escape}" (any SDL key name) presses that key. No ',' or ':' in <text>.
 // "frame:sdlpad:<button>:frames" / "frame:sdlkey:<key>:frames" hold a controller button / key as real events (down
 //   at frame, up `frames` later): they reach menus and the on-screen keyboard first, as a player's would.
+// "frame:sdldrag:<x0>/<y0>/<x1>/<y1>:frames" holds the left mouse button from window point x0, y0 and moves the
+//   pointer to x1, y1 over `frames`, letting go there (the map dragged, #130); "sdlmove" the same without the button.
 // "frame:shot:<name>" saves the window (game + menus) to build/<name>.png.
 // "frame:sdlclick:<x>/<y>:frames" moves the pointer to window point x, y and holds the left mouse button there (down at
 //   frame, up `frames` later) as real events - a player's click on the overlay menu (#108).
@@ -1159,6 +1684,24 @@ static void test_push(uint64_t frame, unsigned long start, unsigned long len, co
         SDL_PushEvent(&e);
         return;
     }
+    if (!strcmp(dev, "sdldrag") || !strcmp(dev, "sdlmove")) {  // (x0/y0/x1/y1: from the first point to the second; sdldrag with the left button held)
+        float x0, y0, x1, y1;
+        if (sscanf(arg, "%f/%f/%f/%f", &x0, &y0, &x1, &y1) != 4 || frame < start || frame > start + len) return;
+        extern SDL_Window *ui_window(void);
+        SDL_WindowID wid = ui_window() ? SDL_GetWindowID(ui_window()) : 0;
+        float t = len ? (float)(frame - start) / len : 1, x = x0 + (x1 - x0) * t, y = y0 + (y1 - y0) * t;
+        e.type = SDL_EVENT_MOUSE_MOTION;
+        e.motion.which = TEST_DEVICE, e.motion.windowID = wid, e.motion.x = x, e.motion.y = y;
+        e.motion.xrel = len ? (x1 - x0) / len : 0, e.motion.yrel = len ? (y1 - y0) / len : 0;
+        SDL_PushEvent(&e);
+        if ((frame != start && frame != start + len) || !strcmp(dev, "sdlmove")) return;
+        memset(&e, 0, sizeof e);
+        e.type = frame == start ? SDL_EVENT_MOUSE_BUTTON_DOWN : SDL_EVENT_MOUSE_BUTTON_UP;
+        e.button.which = TEST_DEVICE, e.button.windowID = wid, e.button.button = SDL_BUTTON_LEFT, e.button.down = frame == start;
+        e.button.clicks = 1, e.button.x = x, e.button.y = y;
+        SDL_PushEvent(&e);
+        return;
+    }
     if (!strcmp(dev, "sdlpad")) {
         int b = bind_pad_from_name(arg);
         if (b < 0 || b >= SDL_GAMEPAD_BUTTON_COUNT || (frame != start && frame != start + len)) return;
@@ -1197,19 +1740,24 @@ static void host_test_frame(uint64_t frame) {
     static const char *hspec, *bspec;
     static int init;
     if (!init) { init = 1; hspec = getenv("ODYSSEY_HOST_INPUT"); bspec = getenv("ODYSSEY_BIND_TEST"); host_test = hspec; }
-    char buf[2048];
+    static char *buf;  // (the whole list: a 2 KB copy dropped every entry after about the hundredth)
+    static size_t cap;
     if (hspec) {
         uint8_t keys[BIND_KEY_CODE_COUNT] = {0};
         uint32_t padm = 0;
         int32_t sx = 0, sy = 0;
-        snprintf(buf, sizeof buf, "%s", hspec);
+        size_t need = strlen(hspec) + 1;
+        if (need > cap) { free(buf); buf = malloc(need); cap = buf ? need : 0; }
+        if (!buf) return;
+        memcpy(buf, hspec, need);
         char *save = NULL;
         for (char *tok = strtok_r(buf, ",", &save); tok; tok = strtok_r(NULL, ",", &save)) {
             unsigned long start = 0, len = 10;
             char dev[12] = "", name[400] = "";
             if (sscanf(tok, "%lu:%11[a-z]:%399[^:]:%lu", &start, dev, name, &len) < 3) continue;
             if (!strcmp(dev, "type") || !strcmp(dev, "sdlpad") || !strcmp(dev, "sdlkey") || !strcmp(dev, "shot") ||
-                !strcmp(dev, "quit") || !strcmp(dev, "sdlclick")) {
+                !strcmp(dev, "quit") || !strcmp(dev, "sdlclick") || !strcmp(dev, "sdldrag") ||
+                !strcmp(dev, "sdlmove")) {
                 test_push(frame, start, len, dev, name);
                 continue;
             }
@@ -1224,6 +1772,7 @@ static void host_test_frame(uint64_t frame) {
             else if (!strcmp(dev, "pointer")) {  // the pointer at <x>/<y> in layout coordinates (the menus' pointer)
                 float px, py;
                 if (sscanf(name, "%f/%f", &px, &py) == 2) {
+                    pointer_note_device(false);  // (a mouse use, as a real move is)
                     atomic_store(&pointer_lx, px), atomic_store(&pointer_ly, py);
                     atomic_store(&pointer_moved_ns, plat_now_ns());
                 }
@@ -1242,9 +1791,10 @@ static void host_test_frame(uint64_t frame) {
         if (pch) recompute_pad();
     }
     if (bspec) {
-        snprintf(buf, sizeof buf, "%s", bspec);
+        char bbuf[2048];
+        snprintf(bbuf, sizeof bbuf, "%s", bspec);
         char *save = NULL;
-        for (char *tok = strtok_r(buf, ",", &save); tok; tok = strtok_r(NULL, ",", &save)) {
+        for (char *tok = strtok_r(bbuf, ",", &save); tok; tok = strtok_r(NULL, ",", &save)) {
             unsigned long start = 0;
             char dev[8] = "", in[16] = "", host[40] = "";
             if (sscanf(tok, "%lu:%7[a-z]:%15[a-z_]:%39[^:]", &start, dev, in, host) < 3) continue;
@@ -1396,6 +1946,16 @@ void input_native_tick_end(void) { tick_input_active = false; input_cappy_tick_e
 
 static int32_t clamp_axis(int32_t v) { return v > 32767 ? 32767 : v < -32767 ? -32767 : v; }
 
+// The walk modifier (#196, Controls "Walk (hold)"): while its key or button is held the left stick may reach only
+// walk_speed percent of a full tilt - a key is all or nothing, so without it Mario can only run. The cap is on the
+// stick's length, not on each axis: a keyboard's diagonal (both axes at full tilt, length 1.41) then walks as slowly as
+// a straight line, and a controller's stick keeps its direction and its finer steps below the cap.
+static void walk_cap(int32_t *x, int32_t *y) {
+    float cap = (float)g_settings.walk_speed / 100.0f * 32767.0f, len = hypotf((float)*x, (float)*y);
+    if (len <= cap) return;
+    *x = (int32_t)lroundf((float)*x * cap / len), *y = (int32_t)lroundf((float)*y * cap / len);
+}
+
 // A ride recorded once and replayed by scripts (docs/perf-plan-heavy-views.md): ODYSSEY_INPUT_RECORD=<file> writes
 // what the game is given at each poll of player 1's pad - buttons and both sticks as the game gets them (keyboard,
 // mouse camera and controller already combined) - keyed to the stage's gameplay tick (odyssey_stage_ticks) and the
@@ -1458,6 +2018,29 @@ static void ride_io(uint64_t *b, int32_t ax[4]) {
     memcpy(ax, recs[i].ax, sizeof recs[i].ax);
 }
 
+// Screenshot (Controls: "Screenshot"): the window's next picture (game, HUD and anything over it) saved as
+// screenshots/Super Odyssey <date> <time>.png in the game's folder. The present saves it (nvn/vulkan/device.c).
+void input_screenshot(void) {
+    extern char g_window_shot_request[256];
+    if (g_window_shot_request[0]) return;  // (one waiting already)
+    SDL_CreateDirectory("screenshots");
+    time_t t = time(NULL);
+    struct tm tm;
+#ifdef _WIN32
+    localtime_s(&tm, &t);
+#else
+    localtime_r(&t, &tm);
+#endif
+    char path[256];
+    snprintf(path, sizeof path, "screenshots/Super Odyssey %04d-%02d-%02d %02d-%02d-%02d.png", tm.tm_year + 1900,
+             tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec);
+    for (int n = 2; n < 100 && SDL_GetPathInfo(path, NULL); n++)  // (two in one second)
+        snprintf(path, sizeof path, "screenshots/Super Odyssey %04d-%02d-%02d %02d-%02d-%02d (%d).png", tm.tm_year + 1900,
+                 tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec, n);
+    snprintf(g_window_shot_request, sizeof g_window_shot_request, "%s", path);
+    LOG("[input] screenshot: %s\n", path);
+}
+
 // NpadFullKeyState / NpadHandheldState / NpadJoy*State share this layout (0x28 bytes):
 // {int64 sampling, u64 buttons, AnalogStick L {x,y}, AnalogStick R {x,y}, u32 attributes}
 static void fill_state(Cpu *c) {
@@ -1486,7 +2069,87 @@ static void fill_state(Cpu *c) {
         if (g_inject_plus > 0) { until = renderer_present_count() + 10; g_inject_plus = 0; }
         if (renderer_present_count() < until) b |= 1ull << BTN_PLUS;
     }
-    int32_t lx = clamp_axis((menu ? 0 : key_lx + pad_lx) + script_lx), ly = clamp_axis((menu ? 0 : key_ly + pad_ly) + script_ly);
+    // The spin throw (Controls: "Spin throw", #73): the left stick turned two full circles in 0.3 s and the throw (Y)
+    // pressed for its last part - the game's spin throw, for a keyboard, or a controller whose stick can't turn that fast.
+    // The screenshot (Controls: "Screenshot", #123): the window's next picture as a PNG.
+    // Counted in the game's own updates (odyssey_stage_ticks), not time: a slow frame rate must not skip steps.
+    bool spin_now = false;
+    float spin_angle = 0;
+    {
+        extern uint64_t odyssey_stage_ticks(void);
+        static uint64_t spin_at;  // (the update it started at, + 1)
+        uint64_t tick = odyssey_stage_ticks();
+        bool spin_pad = atomic_exchange(&spin_pad_pressed, false);
+        bool spin_key = atomic_exchange(&spin_key_pressed, false);
+        bool spin_press = spin_pad || spin_key;
+        // (#154: turning the left stick moved and turned Mario - he drifted right - and the throw pressed near its end
+        // could come out as a plain throw before the spin. A shake with Cappy on Mario's head is the game's own spin
+        // throw, as the controller's motion gives it: the press shakes for 250 ms instead, the stick untouched.
+        // ODYSSEY_SPIN_STICK=1: the stick's two circles and the throw, as before.)
+        static int spin_stick = -1;
+        if (spin_stick < 0) spin_stick = getenv("ODYSSEY_SPIN_STICK") && atoi(getenv("ODYSSEY_SPIN_STICK"));
+        if (spin_press && !menu && !spin_stick) {
+            // (a sideways flick, not a shake: see motion_push. ODYSSEY_SPIN_SHAKE=1: the shake, as 1.0.9)
+            static int spin_shake = -1;
+            if (spin_shake < 0) spin_shake = getenv("ODYSSEY_SPIN_SHAKE") && atoi(getenv("ODYSSEY_SPIN_SHAKE"));
+            atomic_store(spin_shake ? &shake_inject_until_ns : &flick_inject_until_ns, plat_now_ns() + 250000000ull);
+            spin_press = false;
+        }
+        if (spin_press && !menu && (!spin_at || tick + 1 - spin_at > 24)) spin_at = tick + 1;
+        uint64_t dt = spin_at ? tick + 1 - spin_at : UINT64_MAX;
+        if (dt < 18 && !menu) {  // two full turns, 45 degrees an update, then two updates more
+            spin_now = true;
+            spin_angle = (float)dt * 0.78539816f;
+            if (dt >= 10) b |= 1ull << BTN_Y;
+        }
+        bool shot_pad = atomic_exchange(&shot_pad_pressed, false), shot_key = atomic_exchange(&shot_key_pressed, false);
+        if (shot_pad || shot_key) input_screenshot();
+        bool up_pad = atomic_exchange(&up_pad_pressed, false), up_key = atomic_exchange(&up_key_pressed, false);
+        if ((up_pad || up_key) && !menu)
+            atomic_store(&upflick_inject_until_ns, plat_now_ns() + 250000000ull);
+        bool down_pad = atomic_exchange(&down_pad_pressed, false), down_key = atomic_exchange(&down_key_pressed, false);
+        if ((down_pad || down_key) && !menu)
+            atomic_store(&downflick_inject_until_ns, plat_now_ns() + 250000000ull);
+        // Homing throw (Controls "Shake button and key", #137): a press throws Cappy (Y for 5 updates) and, 16 updates
+        // later with Cappy out, shakes the controller for 250 ms - the homing attack. A shake while Cappy sits on
+        // Mario's head is the game's spin throw, which the key gave whenever pressed before (tested: any axis, with or
+        // without a turn). Tested in Cap Kingdom: 16 updates / 250 ms sent the hovering Cappy off and back; 12 / 150
+        // left it hovering. With Cappy already out, the throw does nothing and the shake homes.
+        static uint64_t homing_at;
+        static bool homing_was;
+        bool homing_down = g_settings.shake_homing && (atomic_load(&shake_pad_down) || bound_key(g_settings.motion_shake_key));
+        if (homing_down && !homing_was && !menu && (!homing_at || tick + 1 - homing_at > 20)) homing_at = tick + 1;
+        homing_was = homing_down;
+        uint64_t ht = homing_at ? tick + 1 - homing_at : UINT64_MAX;
+        if (ht < 5 && !menu) b |= 1ull << BTN_Y;
+        if (ht == 16 && !menu) atomic_store(&shake_inject_until_ns, plat_now_ns() + 250000000ull);
+    }
+    // The map (Minus) snaps to a flag and takes A only while the left stick is exactly at rest (StageSceneStateStageMap:
+    // al::isNearZero, 0.001): a controller whose stick rests a little past the deadzone slid the map on by itself, and
+    // warps did nothing (#252). There a controller's small tilts count as none; elsewhere Mario ignores them himself.
+    int32_t plx = pad_lx, ply = pad_ly, prx = pad_rx, pry = pad_ry;
+    extern bool odyssey_map_open(void);  // (hle/odyssey_pointer.c)
+    if ((plx || ply || prx || pry) && odyssey_map_open()) {
+        const float rest = 0.15f * 32767;
+        if (hypotf((float)plx, (float)ply) < rest) plx = ply = 0;
+        if (hypotf((float)prx, (float)pry) < rest) prx = pry = 0;
+    }
+    int32_t lx = clamp_axis((menu ? 0 : key_lx + plx + atomic_load(&map_drag_lx)) + script_lx);
+    int32_t ly = clamp_axis((menu ? 0 : key_ly + ply + atomic_load(&map_drag_ly)) + script_ly);
+    // The walk modifier (Controls, "Walk modifier"). Hold to walk: the limit applies while its key or button is held. Hold
+    // to run: it applies unless that is held - and only once a key or button is set, or nothing could lift it. The
+    // stick-direction buttons below (the game's menus read them) still see the stick as it was pushed, so a limit never
+    // locks the menus.
+    int32_t dir_lx = lx, dir_ly = ly;
+    {
+        bool held = bound_key(g_settings.walk_key) || atomic_load(&walk_pad_down);
+        bool set = g_settings.walk_key > 0 || g_settings.walk_pad >= 0;
+        if (!menu && (g_settings.walk_mode ? set && !held : held)) walk_cap(&lx, &ly);
+    }
+    if (spin_now) {  // (the spin throw is not walked)
+        lx = (int32_t)(sinf(spin_angle) * 32767), ly = (int32_t)(cosf(spin_angle) * 32767);
+        dir_lx = lx, dir_ly = ly;
+    }
     int32_t mrx = 0, mry = 0;
     mouse_stick(&mrx, &mry);  // (sampled even under a menu: its movement there is dropped, not saved up)
     {   // ODYSSEY_LOG_MOUSE=1: the mouse's right stick as the game reads it
@@ -1494,12 +2157,13 @@ static void fill_state(Cpu *c) {
         if (lm < 0) lm = getenv("ODYSSEY_LOG_MOUSE") != NULL;
         if (lm && (mrx || mry) && n++ % 20 == 0) LOG("[input] mouse camera: right stick %d %d%s\n", mrx, mry, menu ? " (menu up: dropped)" : "");
     }
-    int32_t rx = clamp_axis((menu ? 0 : key_rx + pad_rx + mrx) + script_rx), ry = clamp_axis((menu ? 0 : key_ry + pad_ry + mry) + script_ry);
+    int32_t rx = clamp_axis((menu ? 0 : key_rx + prx + mrx) + script_rx);
+    int32_t ry = clamp_axis((menu ? 0 : key_ry + pry + mry + atomic_load(&menu_map_zoom)) + script_ry);
     // stick directions also appear as buttons (bits 16-23)
-    if (lx < -16000) b |= 1ull << 16;
-    if (ly > 16000) b |= 1ull << 17;
-    if (lx > 16000) b |= 1ull << 18;
-    if (ly < -16000) b |= 1ull << 19;
+    if (dir_lx < -16000) b |= 1ull << 16;
+    if (dir_ly > 16000) b |= 1ull << 17;
+    if (dir_lx > 16000) b |= 1ull << 18;
+    if (dir_ly < -16000) b |= 1ull << 19;
     if (rx < -16000) b |= 1ull << 20;
     if (ry > 16000) b |= 1ull << 21;
     if (rx > 16000) b |= 1ull << 22;
@@ -1548,7 +2212,9 @@ HLE_FUNC("_ZN2nn3hid21ShowControllerSupportEPNS0_27ControllerSupportResultInfoER
          hid_show_controller_support) {
     uint8_t *out = (uint8_t *)(uintptr_t)c->x[0];
     const uint8_t *arg = (const uint8_t *)(uintptr_t)c->x[1];
-    bool two = input_cappy_id() && arg && (int8_t)arg[1] >= 2 && !arg[5];
+    bool asks_two = arg && (int8_t)arg[1] >= 2 && !arg[5];
+    input_cappy_two_players(asks_two);
+    bool two = input_cappy_id() && asks_two;
     if (out) {
         memset(out, 0, 8);
         out[0] = two ? 2 : 1;
@@ -1588,13 +2254,24 @@ HLE_FUNC("_ZN2nn3hid27BindNpadStyleSetUpdateEventERKjPNS_2os15SystemEventTypeENS
     LOG("[input] style set update event bound\n");
 }
 
-// Vibration: the SDK's vibration node graph and sead's vibration thread stay recompiled and send the game's HD rumble -
-// a low and a high band's amplitude for each device (left / right Joy-Con, or the two sides of a Pro Controller) -
+static void vibration_hd_sample(float out[4], const float value[4], float strength) {
+    for (int b = 0; b < 2; b++) {
+        float amp = value[2 * b], freq = value[2 * b + 1];
+        out[2 * b] = isfinite(amp) ? fminf(fmaxf(amp, 0) * strength, 1.0f) : 0;
+        out[2 * b + 1] = isfinite(freq) && freq > 0 ? freq : (b ? 320 : 160);
+    }
+}
+
+// Vibration: the SDK's recompiled vibration thread sends the game's HD rumble -
+// a low and a high band's amplitude and frequency for each side of the controller -
 // through the hid service (services/hid_set.c: SendVibrationValue(s)) to here: onto the gamepad's two motors, the
 // stronger side per band (low band: the low-frequency motor). Sent again while it lasts, so a value runs 250 ms at most:
 // a game that stops sending stops the rumble. Controls tab "Vibration" (`vibration` in settings.ini).
-void input_vibration(uint32_t handle, float amp_low, float amp_high) {
+// Switch 2 controllers over Bluetooth and the primary DualSense with RenHDrum take both bands per side,
+// before the two-motor mix. The VibrationValue is low amplitude, low frequency, high amplitude, high frequency.
+void input_vibration(uint32_t handle, const float value[4]) {
     static float lo[2][2], hi[2][2];
+    static float hd[2][2][4] = {{{0, 160, 0, 320}, {0, 160, 0, 320}}, {{0, 160, 0, 320}, {0, 160, 0, 320}}};
     static uint16_t last_l[2], last_h[2];
     static uint64_t last_ns[2];
     static int log = -1;  // ODYSSEY_LOG_RUMBLE=1: each change sent to the gamepad
@@ -1602,7 +2279,38 @@ void input_vibration(uint32_t handle, float amp_low, float amp_high) {
     int side = handle & 1;
     unsigned player = (handle >> 8) & 0xff;
     if (player > 1) return;
+    float amp_low = value[0], amp_high = value[2];
     lo[player][side] = isfinite(amp_low) ? amp_low : 0, hi[player][side] = isfinite(amp_high) ? amp_high : 0;
+    float strength = g_settings.rumble_strength >= 25 && g_settings.rumble_strength <= 200 ? g_settings.rumble_strength / 100.0f : 1.0f;
+    {   // (a Switch 2 controller over Bluetooth: the game's own values, both sides, as they come)
+        uint32_t id = player == 1 ? input_cappy_id() : input_primary_id();
+        if (id && switch2_owns(id)) {
+            float *o = hd[player][side];
+            vibration_hd_sample(o, value, g_settings.rumble ? strength : 0);
+            if (log) LOG("[input] rumble player %u side %d: %.2f @ %.0f Hz, %.2f @ %.0f Hz (Switch 2 controller)\n", player + 1,
+                         side, o[0], o[1], o[2], o[3]);
+            switch2_rumble_hd(id, (const float (*)[4])hd[player]);
+            return;
+        }
+    }
+#ifdef _WIN32
+    if (player == 0 && dualsense_haptics_has_pad()) {
+        float sample[4];
+        vibration_hd_sample(sample, value, g_settings.rumble ? strength : 0);
+        pthread_mutex_lock(&pad_rumble_lock);
+        bool handled = dualsense_haptics_vibration(side, sample);
+        if (handled && (last_l[0] || last_h[0])) {
+            SDL_RumbleGamepad(pad, 0, 0, 0);
+            last_l[0] = last_h[0] = 0;
+        }
+        pthread_mutex_unlock(&pad_rumble_lock);
+        if (handled) {
+            if (log) LOG("[haptics] side %d: %.2f @ %.0f Hz, %.2f @ %.0f Hz\n",
+                         side, sample[0], sample[1], sample[2], sample[3]);
+            return;
+        }
+    }
+#endif
     float l = fmaxf(lo[player][0], lo[player][1]), h = fmaxf(hi[player][0], hi[player][1]);
     if (!g_settings.rumble) l = h = 0;
     // (the Joy-Cons' actuators are strong: the game's amplitudes are mostly 0.02-0.2, which an Xbox-style gamepad's
@@ -1610,11 +2318,7 @@ void input_vibration(uint32_t handle, float amp_low, float amp_high) {
     // 0.015, nothing. Not on controllers with HD rumble or voice coils - Switch Pro, Joy-Con, DualSense: they take the
     // game's amplitudes as on the Switch. Boosted there, the game's steady footstep rumble (~0.1 while walking) became
     // a constant strong buzz on a Pro Controller - owner, 2026-11-15)
-    SDL_Gamepad *gp = pad;
-    SDL_GamepadType gt = gp ? SDL_GetGamepadType(gp) : SDL_GAMEPAD_TYPE_UNKNOWN;
-    bool fine = gt == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO || gt == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_LEFT ||
-                gt == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_RIGHT || gt == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_PAIR ||
-                gt == SDL_GAMEPAD_TYPE_PS5;
+    bool fine = atomic_load(&pad_is_fine);
     if (fine) {
         l = l < 0.015f ? 0 : fminf(l, 1);
         h = h < 0.015f ? 0 : fminf(h, 1);
@@ -1622,7 +2326,6 @@ void input_vibration(uint32_t handle, float amp_low, float amp_high) {
         l = l < 0.015f ? 0 : (fminf(l, 1) + powf(fminf(l, 1), 0.4f)) * 0.5f;
         h = h < 0.015f ? 0 : (fminf(h, 1) + powf(fminf(h, 1), 0.4f)) * 0.5f;
     }
-    float strength = g_settings.rumble_strength >= 25 && g_settings.rumble_strength <= 200 ? g_settings.rumble_strength / 100.0f : 1.0f;
     l = fminf(l * strength, 1.0f), h = fminf(h * strength, 1.0f);
     uint16_t L = (uint16_t)(l * 65535.0f), H = (uint16_t)(h * 65535.0f);
     uint64_t now = plat_now_ns();
@@ -1630,8 +2333,10 @@ void input_vibration(uint32_t handle, float amp_low, float amp_high) {
     last_l[player] = L, last_h[player] = H, last_ns[player] = now;
     if (log) LOG("[input] rumble player %u %.2f %.2f\n", player + 1, L / 65535.0, H / 65535.0);
     if (player == 1) { input_cappy_rumble(L / 65535.0f, H / 65535.0f); return; }
-    SDL_Gamepad *p = pad;
-    if (p) SDL_RumbleGamepad(p, L, H, (L | H) ? 250 : 0);
+    // (held under pad_rumble_lock so SDL_CloseGamepad on the event thread cannot race with SDL_RumbleGamepad)
+    pthread_mutex_lock(&pad_rumble_lock);
+    if (pad) SDL_RumbleGamepad(pad, L, H, (L | H) ? 250 : 0);
+    pthread_mutex_unlock(&pad_rumble_lock);
 }
 
 HLE_FUNC("_ZN2nn3hid25InitializeVibrationDeviceERKNS0_21VibrationDeviceHandleE", hid_init_vibration) { (void)c; }

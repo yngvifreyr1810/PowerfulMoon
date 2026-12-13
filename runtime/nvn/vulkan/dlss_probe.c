@@ -1,8 +1,10 @@
 #include "dlss_probe.h"
+#include "temporal_scale.h"
 #include "fsr3_sdk.h"
 #include "xess_sdk.h"
 #include "fsr2.h"
 #include "sl_glue.h"
+#include "gtao.h"
 
 #ifndef __APPLE__
 // (the temporal upscalers' common pipeline - scene detection, jitter, depth, motion vectors - on every Vulkan build;
@@ -79,6 +81,18 @@ double vk_temporal_scale(void) {
     return scales[temporal_mode()];
 }
 
+// Compute the temporal upscaler's input render size for output picture (vw x vh) and per-axis scale.
+// - Native AA / DLAA (scale >= 1): exact native display resolution (no 60-line snap that would shrink 1280x800 or
+//   exceed 2560x1600).
+// - Upscaling modes (Quality 66.7%, Balanced 58.8%, Performance 50%): snap height to 60 lines (1/15th of Switch's
+//   900p so quarter/fifth lighting and mist targets divide cleanly without Cap Kingdom mist artifacts), clamped
+//   strictly below vh, then derive width from the same effective scale (rh / vh) so pixel aspect ratio stays uniform.
+void vk_temporal_render_size(double vw, double vh, double scale, double *rw, double *rh) {
+    static double snap_h = 0;
+    if (!snap_h) snap_h = getenv("ODYSSEY_TEMPORAL_SNAP_H") ? atof(getenv("ODYSSEY_TEMPORAL_SNAP_H")) : 60.0;
+    temporal_render_size_calc(vw, vh, scale, snap_h, rw, rh);
+}
+
 static void close_ngx(void) {
 #ifdef _WIN32
     if (ngx.library) FreeLibrary(ngx.library);
@@ -126,10 +140,38 @@ void vk_dlss_probe_instance(const char **ext, uint32_t *count, uint32_t capacity
         return;
     }
     wcscat(path, L"\\_nvngx.dll");
-    ngx.library = LoadLibraryExW(path, NULL, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+    // (ODYSSEY_DLSS_STALE_PATH=1, tests: as if the registry named a removed driver folder - the fallback below)
+    ngx.library = getenv("ODYSSEY_DLSS_STALE_PATH") ? (SetLastError(126), NULL)
+                                                   : LoadLibraryExW(path, NULL, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!ngx.library) {
         LOG("[dlss] cannot load driver NGX core (Windows error %lu)\n", (unsigned long)GetLastError());
-        return;
+        // (#189, RTX 3080, driver 621.01: error 126 - the registry's FullPath can still name the folder of a driver
+        // since replaced, which Windows removed. The installed driver's own copy is in the driver store: the newest
+        // nv* package there that has one.)
+        wchar_t root[MAX_PATH], pattern[MAX_PATH + 64], best[MAX_PATH + 64] = L"";
+        FILETIME best_time = {0};
+        UINT rl = GetSystemDirectoryW(root, MAX_PATH);
+        if (rl && rl < MAX_PATH - 64) {
+            _snwprintf(pattern, MAX_PATH + 64, L"%ls%lcDriverStore%lcFileRepository%lcnv*", root, 92, 92, 92);
+            WIN32_FIND_DATAW d;
+            HANDLE h = FindFirstFileW(pattern, &d);
+            if (h != INVALID_HANDLE_VALUE) {
+                do {
+                    if (!(d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+                    wchar_t cand[MAX_PATH + 64];
+                    _snwprintf(cand, MAX_PATH + 64, L"%ls%lcDriverStore%lcFileRepository%lc%ls%lc_nvngx.dll", root, 92, 92, 92,
+                               d.cFileName, 92);
+                    WIN32_FILE_ATTRIBUTE_DATA fa;
+                    if (GetFileAttributesExW(cand, GetFileExInfoStandard, &fa) && CompareFileTime(&fa.ftLastWriteTime, &best_time) > 0)
+                        best_time = fa.ftLastWriteTime, wcscpy(best, cand);
+                } while (FindNextFileW(h, &d));
+                FindClose(h);
+            }
+        }
+        if (best[0]) ngx.library = LoadLibraryExW(best, NULL, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+        LOG("[dlss] the driver store's NGX core: %s (Windows error %lu)\n", !best[0] ? "none found" : ngx.library ? "loaded" : "not loaded",
+            ngx.library ? 0ul : (unsigned long)GetLastError());
+        if (!ngx.library) return;
     }
 #define GET(member, name) ngx.member = (void *)GetProcAddress(ngx.library, "NVSDK_NGX_VULKAN_" name)
     GET(init, "Init_Ext2");
@@ -181,6 +223,7 @@ typedef struct {
     uint32_t w, h, ow, oh;
     int mode;
     unsigned model;
+    bool hdr;
     NgxFeature *feature;
     double ms;
 } DlssMake;
@@ -218,7 +261,8 @@ static DWORD WINAPI dlss_make_thread(void *arg) {
         set_uint(p, "OutHeight", mk.oh);
         set_int(p, "PerfQualityValue", quality[mk.mode]);
         set_uint(p, hints[mk.mode], mk.model);
-        set_int(p, "DLSS.Feature.Create.Flags", 1 << 1);
+        // MVLowRes (1<<1); when HDR10 is active, also IsHDR (1<<0) | AutoExposure (1<<6) so highlights >1.0 aren't clipped.
+        set_int(p, "DLSS.Feature.Create.Flags", (1 << 1) | (mk.hdr ? ((1 << 0) | (1 << 6)) : 0));
         ok = ngx.create(cb, 1, p, &feature) == 1 && feature;
         VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb};
         bool ended = vkEndCommandBuffer(cb) == VK_SUCCESS;
@@ -306,8 +350,25 @@ static struct {
     NgxParameters *parameters;
     NgxFeature *feature;
     int feature_mode, feature_preset, feature_backend;
-    bool feature_ml;
+    bool feature_ml, feature_hdr;
+    _Atomic uint32_t live_w, live_h, live_ow, live_oh;
+    _Atomic uint64_t live_ns;
 } dlss;
+
+bool vk_temporal_active_info(uint32_t *in_w, uint32_t *in_h, uint32_t *out_w, uint32_t *out_h) {
+    uint64_t last = atomic_load_explicit(&dlss.live_ns, memory_order_relaxed);
+    if (!vk_temporal_enabled() || !last || plat_now_ns() - last > 2000000000ull) return false;
+    uint32_t w = atomic_load_explicit(&dlss.live_w, memory_order_relaxed);
+    uint32_t h = atomic_load_explicit(&dlss.live_h, memory_order_relaxed);
+    uint32_t ow = atomic_load_explicit(&dlss.live_ow, memory_order_relaxed);
+    uint32_t oh = atomic_load_explicit(&dlss.live_oh, memory_order_relaxed);
+    if (!w || !h || !ow || !oh) return false;
+    if (in_w) *in_w = w;
+    if (in_h) *in_h = h;
+    if (out_w) *out_w = ow;
+    if (out_h) *out_h = oh;
+    return true;
+}
 
 static float halton(unsigned index, unsigned base) {
     float value = 0, weight = 1;
@@ -395,6 +456,7 @@ void vk_dlss_set_camera(const DlssCamera *camera) {
     if (!logged && getenv("ODYSSEY_DLSS_HISTORY_TRACE")) { LOG("[dlss-history] first camera received\n"); logged = true; }
     dlss.camera = *camera;
     dlss.camera_ready = true;
+    vk_gtao_set_projection(camera->projection);  // (ambient occlusion: gtao.c)
 }
 
 void vk_dlss_queue_camera(const DlssCamera *camera) {
@@ -527,7 +589,7 @@ static bool motion_init(VkCommandBuffer cb) {
     if (dlss.motion.image) return true;
     if (dlss.motion_pipeline)
         return make_image(&dlss.motion, cb, dlss.w, dlss.h, VK_FORMAT_R16G16_SFLOAT,
-                          VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
+                          VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
     static const char shader[] =
         "#version 450\n"
         "layout(local_size_x=8, local_size_y=8) in;\n"
@@ -565,7 +627,7 @@ static bool motion_init(VkCommandBuffer cb) {
     vkDestroyShaderModule(g_vk.dev, module, NULL);
     if (r != VK_SUCCESS) return failed("camera motion pipeline", (unsigned)r);
     return make_image(&dlss.motion, cb, dlss.w, dlss.h, VK_FORMAT_R16G16_SFLOAT,
-                      VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
+                      VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
 }
 
 static void motion_dispatch(VkCommandBuffer cb, const float transform[16]) {
@@ -613,13 +675,15 @@ static VkImageView evaluate(VkCommandBuffer cb, const TexBackend *color, VkImage
     NgxSetInt set_int = p ? (NgxSetInt)p->methods[3] : NULL;
     NgxSetUint set_uint = p ? (NgxSetUint)p->methods[4] : NULL;
     NgxSetFloat set_float = p ? (NgxSetFloat)p->methods[6] : NULL;
+    bool hdr = g_vk.sc_hdr && fmt == VK_FORMAT_R16G16B16A16_SFLOAT;
     if (!dlss.output.image) {
         if (!make_image(&dlss.output, cb, ow, oh, VK_FORMAT_R16G16B16A16_SFLOAT,
-                        VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT)) return VK_NULL_HANDLE;
+                        VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_COLOR_BIT)) return VK_NULL_HANDLE;
         dlss.ow = ow; dlss.oh = oh;
         dlss.feature_mode = temporal_mode(); dlss.feature_preset = g_settings.dlss_preset;
         dlss.feature_backend = g_settings.temporal_backend;
         dlss.feature_ml = g_settings.temporal_backend == TEMPORAL_FSR4 && vk_fsr4_available();
+        dlss.feature_hdr = hdr;
     }
 #ifdef _WIN32
     if (nvidia && !dlss.feature) {
@@ -642,14 +706,14 @@ static VkImageView evaluate(VkCommandBuffer cb, const TexBackend *color, VkImage
         if (async < 0) async = !getenv("ODYSSEY_DLSS_ASYNC_CREATE") || atoi(getenv("ODYSSEY_DLSS_ASYNC_CREATE"));
         if (async) {
             int state = atomic_load(&mk.state);
-            bool same = mk.w == dlss.w && mk.h == dlss.h && mk.ow == ow && mk.oh == oh && mk.mode == mode && mk.model == model;
+            bool same = mk.w == dlss.w && mk.h == dlss.h && mk.ow == ow && mk.oh == oh && mk.mode == mode && mk.model == model && mk.hdr == hdr;
             if (state == 2 && !same) {  // (made for sizes or a mode no longer wanted)
                 ngx.release(mk.feature);
                 mk.feature = NULL;
                 atomic_store(&mk.state, state = 0);
             }
             if (state == 0 || (state == 3 && !same)) {
-                mk.w = dlss.w, mk.h = dlss.h, mk.ow = ow, mk.oh = oh, mk.mode = mode, mk.model = model;
+                mk.w = dlss.w, mk.h = dlss.h, mk.ow = ow, mk.oh = oh, mk.mode = mode, mk.model = model, mk.hdr = hdr;
                 atomic_store(&mk.state, 1);
                 HANDLE th = CreateThread(NULL, 0, dlss_make_thread, NULL, 0, NULL);
                 if (th) CloseHandle(th);
@@ -663,14 +727,15 @@ static VkImageView evaluate(VkCommandBuffer cb, const TexBackend *color, VkImage
             atomic_store(&mk.state, 0);
             LOG("[dlss] feature made on its own thread in %.1f ms\n", mk.ms);
         } else {
-            set_int(p, "DLSS.Feature.Create.Flags", 1 << 1);
+            set_int(p, "DLSS.Feature.Create.Flags", (1 << 1) | (hdr ? ((1 << 0) | (1 << 6)) : 0));
             unsigned r = ngx.create(cb, 1, p, &dlss.feature);
             if (r != 1 || !dlss.feature) { failed("feature creation", r); return VK_NULL_HANDLE; }
         }
         dlss.ow = ow;
         dlss.oh = oh;
-        dlss.feature_mode = mode; dlss.feature_preset = preset;
-        LOG("[dlss] %s created: %ux%u -> %ux%u, preset hint %u\n", names[mode], dlss.w, dlss.h, ow, oh, model);
+        dlss.feature_mode = mode; dlss.feature_preset = preset; dlss.feature_hdr = hdr;
+        LOG("[dlss] %s created: %ux%u -> %ux%u (%.1f%%), preset hint %u%s\n", names[mode], dlss.w, dlss.h, ow, oh,
+            ow ? 100.0 * dlss.w / ow : 0.0, model, hdr ? ", HDR" : "");
     }
 #endif
 
@@ -713,7 +778,7 @@ static VkImageView evaluate(VkCommandBuffer cb, const TexBackend *color, VkImage
             .jitter = {dlss.scene_jitter[0], dlss.scene_jitter[1]}, .dt_ms = elapsed_ms > 0 && elapsed_ms < 100 ? elapsed_ms : 16.667f,
             .near_z = near_z, .far_z = far_z, .fov_y = 2 * atanf(1 / fabsf(proj[5])),
             .sharpness = *settings_temporal_sharpness() * 0.01f, .reset = reset,
-            .ml = g_settings.temporal_backend == TEMPORAL_FSR4};
+            .ml = g_settings.temporal_backend == TEMPORAL_FSR4, .hdr = hdr};
         if (fsr2) {
             Fsr2Frame g = {.color_view = view, .depth_view = dlss.depth.view, .motion_view = dlss.motion.view,
                 .output_view = dlss.output.view, .output = dlss.output.image, .w = dlss.w, .h = dlss.h, .ow = ow, .oh = oh,
@@ -762,6 +827,11 @@ static VkImageView evaluate(VkCommandBuffer cb, const TexBackend *color, VkImage
     dlss.history = true;
     dlss.last_eval = frame;
     dlss.last_eval_ns = now;
+    atomic_store_explicit(&dlss.live_w, dlss.w, memory_order_relaxed);
+    atomic_store_explicit(&dlss.live_h, dlss.h, memory_order_relaxed);
+    atomic_store_explicit(&dlss.live_ow, ow, memory_order_relaxed);
+    atomic_store_explicit(&dlss.live_oh, oh, memory_order_relaxed);
+    atomic_store_explicit(&dlss.live_ns, now, memory_order_relaxed);
     if (vk_fg_active()) {  // (FSR frame generation: this frame's depth and motion vectors, as the upscaler had them)
         const float *proj = dlss.scene.projection;
         float near_z = fabsf(proj[11] / (proj[10] - 1)), far_z = fabsf(proj[11] / (proj[10] + 1));
@@ -779,7 +849,7 @@ static VkImageView evaluate(VkCommandBuffer cb, const TexBackend *color, VkImage
         SlFrame s = {.depth = {dlss.depth.image, dlss.depth.view, VK_FORMAT_D32_SFLOAT, dlss.w, dlss.h,
                                VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT},
                      .mvec = {dlss.motion.image, dlss.motion.view, VK_FORMAT_R16G16_SFLOAT, dlss.w, dlss.h,
-                              VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT},
+                              VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT},
                      .jitter = {dlss.scene_jitter[0], dlss.scene_jitter[1]}, .aspect = (float)dlss.w / dlss.h, .reset = reset};
         for (int r = 0; r < 4; r++) for (int c = 0; c < 4; c++) s.view_to_clip[r * 4 + c] = proj[c * 4 + r];  // (row vectors)
         memcpy(s.clip_to_prev_clip, matrix, sizeof s.clip_to_prev_clip);  // (the motion pass's, column major: = row vectors)
@@ -791,9 +861,9 @@ static VkImageView evaluate(VkCommandBuffer cb, const TexBackend *color, VkImage
     }
 #endif
     if (++dlss.eval_count == 1 || dlss.eval_count % 240 == 0)
-        LOG("[%s] frame %llu: %llu evaluated frames\n", xess ? "xess" : fsr3 ?
+        LOG("[%s] frame %llu: %llu evaluated frames (%ux%u -> %ux%u)\n", fsr2 ? "fsr2" : xess ? "xess" : fsr3 ?
             (g_settings.temporal_backend == TEMPORAL_FSR4 && vk_fsr4_available() ? "fsr4" : "fsr3") : "dlss",
-            (unsigned long long)frame, (unsigned long long)dlss.eval_count);
+            (unsigned long long)frame, (unsigned long long)dlss.eval_count, dlss.w, dlss.h, ow, oh);
     return dlss.output.view;
 }
 
@@ -811,10 +881,11 @@ static bool can_evaluate(const TexBackend *color, uint32_t ow, uint32_t oh, uint
     return true;
 }
 
-static bool ensure_output(uint32_t ow, uint32_t oh) {
+static bool ensure_output(uint32_t ow, uint32_t oh, bool hdr) {
     return !dlss.ow || (dlss.ow == ow && dlss.oh == oh && dlss.feature_mode == temporal_mode() &&
                         dlss.feature_preset == g_settings.dlss_preset && dlss.feature_backend == g_settings.temporal_backend &&
-                        dlss.feature_ml == (g_settings.temporal_backend == TEMPORAL_FSR4 && vk_fsr4_available())) || reset_output();
+                        dlss.feature_ml == (g_settings.temporal_backend == TEMPORAL_FSR4 && vk_fsr4_available()) &&
+                        dlss.feature_hdr == hdr) || reset_output();
 }
 
 VkImageView vk_dlss_upscale(VkCommandBuffer cb, const TexBackend *color, VkImageView view,
@@ -827,9 +898,10 @@ VkImageView vk_dlss_upscale(VkCommandBuffer cb, const TexBackend *color, VkImage
     if (fmt == VK_FORMAT_B8G8R8A8_SRGB) fmt = VK_FORMAT_B8G8R8A8_UNORM;
     if (fmt != VK_FORMAT_R8G8B8A8_UNORM && fmt != VK_FORMAT_B8G8R8A8_UNORM &&
         fmt != VK_FORMAT_R16G16B16A16_SFLOAT && fmt != VK_FORMAT_A2B10G10R10_UNORM_PACK32) return VK_NULL_HANDLE;
+    bool hdr = g_vk.sc_hdr && fmt == VK_FORMAT_R16G16B16A16_SFLOAT;
     extern void vk_frame_suspend(void), vk_frame_resume(void);
     vk_frame_suspend();
-    VkImageView output = ensure_output(ow, oh) ? evaluate(cb, color, view, fmt, ow, oh, frame) : VK_NULL_HANDLE;
+    VkImageView output = ensure_output(ow, oh, hdr) ? evaluate(cb, color, view, fmt, ow, oh, frame) : VK_NULL_HANDLE;
     vk_frame_resume();
     return output;
 }

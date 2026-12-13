@@ -49,10 +49,21 @@ class AuditPackagesTest(unittest.TestCase):
         return appdir
 
     def test_accepts_launcher_and_matching_seed(self):
-        win = self.write_zip(WINDOWS_FILES)
-        self.assertEqual(check_zip(win, "Windows ZIP", SHA), len(WINDOWS_FILES))
-        self.assertEqual(check_source(self.write_zip(SOURCE_FILES), SHA), len(SOURCE_FILES))
-        self.assertGreaterEqual(check_appimage_root(self.write_appdir(LINUX_FILES), SHA), len(LINUX_FILES))
+        win = self.write_zip({
+            **WINDOWS_FILES,
+            "Super Odyssey PC Recomp/data/mods/smoo-plus/SR-1.0.0-recomp.json": b"{}",
+        })
+        self.assertEqual(check_zip(win, "Windows ZIP", SHA), len(WINDOWS_FILES) + 1)
+        src = self.write_zip({
+            **SOURCE_FILES,
+            "data/mods/smoo-plus/SR-1.0.0-recomp.json": b"{}",
+        })
+        self.assertEqual(check_source(src, SHA), len(SOURCE_FILES) + 1)
+        linux = self.write_appdir({
+            **LINUX_FILES,
+            "usr/bin/data/mods/smoo-plus/SR-1.0.0-recomp.json": b"{}",
+        })
+        self.assertGreaterEqual(check_appimage_root(linux, SHA), len(LINUX_FILES) + 1)
 
     def test_accepts_github_style_source_tar(self):
         tar = self.root / "source.tar.gz"

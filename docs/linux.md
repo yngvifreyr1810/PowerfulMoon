@@ -23,6 +23,13 @@ shader, once.
 If the AppImage won't start with a FUSE error, install your distribution's `fuse3` package, or run it with
 `APPIMAGE_EXTRACT_AND_RUN=1`.
 
+**ARM (aarch64) Linux**: releases also have a `...-linux-aarch64.AppImage`, built the same way by GitHub. We have no
+ARM Linux device, so it is untested by us: please report what works and what doesn't (#158).
+
+**Frame generation** (DLSS and FSR 3 frame generation) is Windows-only: both come as Windows libraries. On Linux an
+outside Vulkan layer can add generated frames, for example `lsfg-vk` (it uses Lossless Scaling's files, so it needs
+that program). It works best when the game already runs near 60 FPS (#277).
+
 ## Steam Deck
 
 Do the install once in **Desktop Mode** (the file pickers need it), then play from **Gaming Mode**.
@@ -65,7 +72,9 @@ The install folder you chose (default `~/.local/share/super-odyssey-pc-recomp`, 
 - `save/` - your saves, `cache/` - compiled shaders, `settings.ini` - settings
 
 The log, `SuperOdysseyRecomp.log`, is always in `~/.local/share/super-odyssey-pc-recomp` (on the internal drive,
-wherever the game is installed); started from a terminal, it prints there instead.
+wherever the game is installed); started from a terminal, it prints there instead. Started from RecompLauncher, it
+is in the launcher's data folder with the rest of the game's files (unless the game was already set up in
+`~/.local/share/super-odyssey-pc-recomp` before: then it stays there).
 
 `ODYSSEY_DATA_ROOT=<dir>` uses another folder for one start.
 

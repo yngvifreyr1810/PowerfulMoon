@@ -47,16 +47,35 @@ typedef struct {
     bool placed_heap;  // coherent GPU-owned heap mapped at the guest address (Linux experiment)
     VkDeviceSize placed_align;
     bool feat_aniso;  // samplerAnisotropy enabled (textures.c: the Anisotropic filtering setting)
+    bool feat_bc;     // textureCompressionBC enabled (textures.c: else CPU BC1-BC5 decode for Adreno #193)
+    bool feat_astc;   // textureCompressionASTC_LDR enabled: ASTC images made as such (textures.c; else decoded on the CPU)
     bool features_depth_clamp;  // depthClamp enabled (exec.c: nvnCommandBufferSetDepthClamp)
+    bool feat_fill_non_solid;   // fillModeNonSolid enabled (exec.c: wireframe / recipe_formats_ok)
     bool gpl;  // VK_EXT_graphics_pipeline_library with fast linking: shaders compile per program, pipelines link (exec.c)
+    bool legacy_renderpass;  // classic VkRenderPass + VkFramebuffer instead of vkCmdBeginRendering (Intel Windows drivers older than 31.0.101.2145 / ODYSSEY_VK_RENDERPASS=1)
     bool pbin;  // VK_KHR_pipeline_binary: shader libraries saved as data and created from it (exec.c lib_binary_*)
     bool headless;  // the shader preparation's process (device.c vk_headless_init)
     bool cache_control;  // pipelineCreationCacheControl: "only if the driver has it compiled" (exec.c libs_from_cache)
     bool storage_write_without_format;
+    // Dynamic pipeline states (ODYSSEY_DYN_STATE=0 disables): collapse PipeKey to cut cold-boot/traversal pipelines 5-10x
+    bool dyn_poly_mode;     // VK_EXT_extended_dynamic_state3: polygonMode
+    bool dyn_depth_clamp;   // VK_EXT_extended_dynamic_state3: depthClampEnable (when features_depth_clamp)
+    bool dyn_blend;         // VK_EXT_extended_dynamic_state3: colorBlendEnable/Equation, colorWriteMask, alphaToCoverageEnable
+    bool dyn_vertex_input;  // VK_EXT_vertex_input_dynamic_state: vkCmdSetVertexInputEXT
+    PFN_vkCmdSetPolygonModeEXT fn_set_polygon_mode;
+    PFN_vkCmdSetDepthClampEnableEXT fn_set_depth_clamp_enable;
+    PFN_vkCmdSetColorBlendEnableEXT fn_set_color_blend_enable;
+    PFN_vkCmdSetColorBlendEquationEXT fn_set_color_blend_equation;
+    PFN_vkCmdSetColorWriteMaskEXT fn_set_color_write_mask;
+    PFN_vkCmdSetAlphaToCoverageEnableEXT fn_set_a2c_enable;
+    PFN_vkCmdSetVertexInputEXT fn_set_vertex_input;
     // window
     VkSurfaceKHR surface;
     VkSwapchainKHR swapchain;
     VkFormat sc_format;
+    VkFormat ui_format;   // the SDR window format (ImGui draws in it; = sc_format unless the window is HDR)
+    bool colorspace_ext;  // VK_EXT_swapchain_colorspace enabled: HDR10 windows can be asked for
+    bool sc_hdr;          // the window is HDR10 (PQ, BT.2020): settings hdr and the display offers it
     VkExtent2D sc_extent;
     uint32_t sc_count;
     VkImage sc_images[8];
@@ -118,11 +137,16 @@ typedef struct TexBackend {
     VkFormat format;
     VkFormat guest_format;  // the format of the game's bytes when the image stores another (textures.c "Banding": half
                             // floats for its RGB10A2 screen targets): uploads and readbacks convert through a blit. 0: format
-    bool debandable;        // one of those targets: half floats while vk_deband()
+    bool debandable;        // one of those targets: half floats while vk_deband() (or the HDR picture: vk_hdr_picture)
+    bool hdr_able;          // the game's window texture, which can take half floats for HDR (textures.c create_image)
+    bool hdr_window;        // ... and has them: the highlights above white reach the window (translate.c rt_kind 4)
+    uint64_t mem_bytes;     // its memory, counted in vk_tex_memory by kind (mem_kind: 0 scaled targets, 1 shadow maps,
+    uint8_t mem_kind;       // 2 the rest: the menu's memory estimates)
     VkImageViewType base_type;
     uint32_t width, height, depth, layers, levels, samples;
     VkImageAspectFlags aspect;
-    bool gpu_owned, uploaded, dynamic, storage;
+    bool gpu_owned, uploaded, dynamic, storage, color_attach;
+    bool snorm_rt;          // bound as a color render target on Intel Windows: forces SNORM -> float substitution even without NVN COMPRESSIBLE flag (#163, #220)
     bool prefetched;        // uploaded ahead of its first use (vk_tex_prefetch): looked at again at that use
     bool paint_cpu_pending; // explicit CPU edits must reach the image even if its next use is a render target
     uint64_t data_hash, sample_hash, checked_frame, full_frame;
@@ -141,6 +165,8 @@ typedef struct TexBackend {
     uint32_t pending_w, pending_h, pending_stride;
     uint8_t astc_bw, astc_bh;  // ASTC without GPU support: decoded to RGBA8 on upload (runtime/nvn/astc.c)
     bool astc_srgb;
+    uint8_t bc_fmt;     // CPU decode fallback when !feat_bc or format unsupported (#193): 1=BC1, 2=BC2, 3=BC3, 4=BC4U, 5=BC4S, 6=BC5U, 7=R4G4B4A4
+    int32_t views_head;  // 1-based head of intrusive list in textures.c view_tab (0 = none; O(1) views_forget)
     int reg;  // slot in textures.c's live list + 1 (a reboot destroys them all)
     int8_t kbp;        // the game's button icon sheet (nvn/kbprompts.c): 1 yes, -1 no, 0 not looked at
     uint32_t kbp_gen;  // what its icons showed at its last upload (kbprompts_generation)
@@ -148,6 +174,9 @@ typedef struct TexBackend {
 
 TexBackend *vk_tex(NvnTexture *t, bool for_render);  // backend image (uploads CPU contents unless for_render)
 bool vk_deband(void);  // smooth gradients (textures.c "Banding"): the menu's setting, ODYSSEY_DEBAND=0|1 overrides it
+bool vk_hdr_picture(void);  // HDR output: the game's picture kept above white to the window (textures.c)
+VmaMemoryUsage vk_tex_memory_usage(void);  // the game's textures: GPU memory, or the system's (small-heap iGPUs: textures.c)
+void vk_tex_memory(uint64_t out[3]);  // the game's textures' bytes: [0] internal-resolution targets, [1] shadow maps, [2] rest
 VkFormat vk_format(uint32_t nvn_format);
 bool vk_format_alpha_one(uint32_t nvn_format);
 // View of t (optionally through an NVN texture view) for rendering or sampling.
@@ -164,6 +193,7 @@ void vk_defer_image(VkImage img, VmaAllocation mem);
 // buffer -> image in guest texels (textures.c: a scaled allocation gets the region scaled in)
 void vk_copy_buffer_to_image(VkCommandBuffer cb, TexBackend *b, VkBuffer buf, const VkBufferImageCopy *rg);
 void vk_defer_view(VkImageView v);
+void vk_defer_framebuffer(VkFramebuffer fb);
 void vk_views_forget(TexBackend *b);  // drop (deferred) the cached views of an image being replaced
 uint64_t vk_frame_counter(void);
 

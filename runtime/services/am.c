@@ -135,7 +135,8 @@ static Service *new_am_storage(const void *data, uint64_t size) {
     return service_new("IStorage", am_storage, st);
 }
 
-extern const uint8_t g_user_id[16];
+extern uint8_t g_user_id[16];  // (services/acc.c: the user, per install when online)
+void acc_user_id_init(void);
 
 static void application_functions(Service *s, IpcReq *req, IpcResp *resp) {
     (void)s;
@@ -145,6 +146,7 @@ static void application_functions(Service *s, IpcReq *req, IpcResp *resp) {
             uint8_t p[0x88] = {0};
             *(uint32_t *)p = 0xC79497CA;
             *(uint32_t *)(p + 4) = 1;
+            acc_user_id_init();  // (the same id acc:u0 answers with)
             memcpy(p + 8, g_user_id, 16);
             preselected_popped = true;
             ipc_return_object(resp, new_am_storage(p, sizeof p));
@@ -155,7 +157,8 @@ static void application_functions(Service *s, IpcReq *req, IpcResp *resp) {
     case 20: OUT(uint64_t, 0) = 0; resp_size(resp, 8); break;  // EnsureSaveData
     case 21: {  // GetDesiredLanguage: the game's text language (settings: runtime/settings.c, "language")
         char lang[8] = {0};
-        snprintf(lang, sizeof lang, "%s", settings_language());
+        extern const char *odyssey_system_language(void);  // (hle/odyssey_language.c)
+        snprintf(lang, sizeof lang, "%s", odyssey_system_language());
         memcpy(resp->data, lang, 8);
         resp_size(resp, 8);
         break;

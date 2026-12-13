@@ -2,6 +2,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
@@ -12,20 +13,22 @@
 #include "../ipc.h"
 #include "../mods.h"
 #include "../paths.h"
+#include "../romfs_read.h"
 
 #define FS_PATH_NOT_FOUND MAKE_RESULT(2, 1)
 #define FS_PATH_EXISTS MAKE_RESULT(2, 2)
 #define FS_TARGET_LOCKED MAKE_RESULT(2, 7)
 #define FS_NOT_EMPTY MAKE_RESULT(2, 8)
+#define FS_INVALID_HANDLE 0xE401  // (runtime/kernel.c R_INVALID_HANDLE: ipc.c's answer for a handle that isn't one)
 
 const char *g_save_dir = "save";
 static int romfs_fd = -1;
 
 // ------------------------------------------------------------------ RomFS file index (offset -> path)
-typedef struct { uint64_t start, size; char *path; int fd; const uint8_t *mem; } Overlay;
+typedef struct { uint64_t start, size; char *path; int fd; const uint8_t *mem; uint8_t *owned; } Overlay;  // (owned: mem to free)
 // in-image patches (copies of RomFS tables with changes): header, dir meta, file hash, file meta
 typedef struct { uint64_t off, size; uint8_t *data; } Patch;
-static Patch patches[8];
+static Patch patches[12];
 static int npatches;
 static Overlay *ov;
 static int ov_n, ov_cap;
@@ -37,11 +40,16 @@ static RomFile *rom_files;
 static int rom_nfiles;
 static uint64_t rom_data_off;
 
+// (objects and their host handles, below: closes the IFile / IDirectory handles a reboot would otherwise leak)
+static void hostobjs_close_all(void);
+
 // Reboot: the index / overlay is built again when the game opens the RomFS again.
 RT_ON_RESET(fs_reset) {
+    hostobjs_close_all();  // (their Services are leaked by kernel_reset, so no on_close runs for them)
     for (int i = 0; i < ov_n; i++) {
         if (ov[i].fd >= 0) close(ov[i].fd);
         free(ov[i].path);
+        free(ov[i].owned);
     }
     for (int i = 0; i < npatches; i++) free(patches[i].data);  // (ov_meta and the extended table are among these)
     for (int i = 0; i < rom_nfiles; i++) free(rom_files[i].path);
@@ -80,7 +88,9 @@ static void rom_dir_path(const uint8_t *dmeta, uint32_t dsize, uint32_t dir, cha
 // ---- files a mod ADDS (names the game's RomFS doesn't have). The game parses the
 // RomFS tables itself, so they're extended: a copy of the file-meta table with the new entries appended (linked
 // into their directory's file list and the name hash buckets) is placed past the end of the image, the header,
-// directory table and hash table are patched to match. New files must go into existing directories.
+// directory table and hash table are patched to match. A directory the game's RomFS doesn't have is made: appended to a
+// copy of the directory table (then also past the end of the image), linked into its parent's and the directory hash's
+// lists (a code mod's own folders: SMOO-Plus' OnlineData/, DebugData/Font/).
 static uint32_t romfs_hash(uint32_t parent, const char *name, uint32_t len) {
     uint32_t hash = parent ^ 123456789;
     for (uint32_t i = 0; i < len; i++) { hash = (hash >> 5) | (hash << 27); hash ^= (uint8_t)name[i]; }
@@ -108,6 +118,46 @@ static int64_t dir_lookup(const uint8_t *dm, uint64_t dsz, const char *path) {
     return cur;
 }
 
+// The directory "a/b/c" in the table dm (dlen bytes used, room for more): made where missing - a new entry at the
+// table's end, first among its parent's child directories and in its hash bucket (dh: the directory hash table, nb
+// buckets). Its offset; -1 if a name is too long or there is no room.
+static int64_t dir_ensure(uint8_t *dm, uint64_t *dlen, uint64_t dcap, uint8_t *dh, uint32_t nb, const char *path) {
+    uint32_t cur = 0;
+    char buf[1024];
+    strlcpy(buf, path, sizeof buf);
+    for (char *tok = strtok(buf, "/"); tok; tok = strtok(NULL, "/")) {
+        uint32_t child, nl = (uint32_t)strlen(tok);
+        memcpy(&child, dm + cur + 8, 4);
+        while (child != 0xFFFFFFFFu && child + 0x18 <= *dlen) {
+            uint32_t l;
+            memcpy(&l, dm + child + 0x14, 4);
+            if (l == nl && !strncasecmp((const char *)dm + child + 0x18, tok, nl)) break;
+            memcpy(&child, dm + child + 4, 4);
+        }
+        if (child == 0xFFFFFFFFu || child + 0x18 > *dlen) {  // (missing: made)
+            uint64_t size = 0x18 + ((nl + 3) & ~3u);
+            if (nl > 255 || *dlen + size > dcap) return -1;
+            uint32_t at = (uint32_t)*dlen, sibling, none = 0xFFFFFFFFu, bucket = romfs_hash(cur, tok, nl) % nb, next;
+            memcpy(&sibling, dm + cur + 8, 4);
+            memcpy(&next, dh + 4 * bucket, 4);
+            memset(dm + at, 0, size);
+            memcpy(dm + at, &cur, 4);             // parent
+            memcpy(dm + at + 4, &sibling, 4);     // next sibling: the parent's first child before
+            memcpy(dm + at + 8, &none, 4);        // first child directory
+            memcpy(dm + at + 0xC, &none, 4);      // first file
+            memcpy(dm + at + 0x10, &next, 4);     // next in the hash bucket
+            memcpy(dm + at + 0x14, &nl, 4);
+            memcpy(dm + at + 0x18, tok, nl);
+            memcpy(dm + cur + 8, &at, 4);
+            memcpy(dh + 4 * bucket, &at, 4);
+            *dlen += size;
+            child = at;
+        }
+        cur = child;
+    }
+    return cur;
+}
+
 // RomFS mods (runtime/mods.c: the folders in mods/ in the data root, paths as in the game's RomFS): their files replace
 // the game's, new ones are added; the game's own image is never changed.
 typedef struct { char rel[1024]; char host[1400]; uint64_t size; int mod; } NewFile;
@@ -128,10 +178,28 @@ static void add_new_files(int fd, const uint64_t *h, const uint8_t *dmeta, uint6
         n++;
     }
     rom_files = realloc(rom_files, sizeof(RomFile) * (rom_nfiles + n));
-    uint64_t hoff = h[5], hsz = h[6];
-    uint8_t *dcopy = malloc(dsz), *hcopy = malloc(hsz), *head = malloc(0x50);
+    uint64_t hoff = h[5], hsz = h[6], dhoff = h[1], dhsz = h[2];
+    uint64_t dcap = dsz, dlen = dsz;
+    for (int i = 0; i < n; i++) dcap += strlen(nf[i].rel) + 0x1C * 16;  // (room for the directories it may need)
+    uint8_t *dcopy = malloc(dcap), *hcopy = malloc(hsz), *head = malloc(0x50), *dhcopy = malloc(dhsz);
     memcpy(dcopy, dmeta, dsz);
-    if (pread(fd, hcopy, hsz, (off_t)hoff) != (ssize_t)hsz || pread(fd, head, 0x50, 0) != 0x50) return;
+    if (pread(fd, hcopy, hsz, (off_t)hoff) != (ssize_t)hsz || pread(fd, head, 0x50, 0) != 0x50 ||
+        pread(fd, dhcopy, dhsz, (off_t)dhoff) != (ssize_t)dhsz)
+        return;
+    // the directories the new files need that the game's RomFS doesn't have
+    int new_dirs = 0;
+    for (int i = 0; i < n; i++) {
+        char dirp[1024];
+        strlcpy(dirp, nf[i].rel, sizeof dirp);
+        char *slash = strrchr(dirp, '/');
+        if (!slash) continue;
+        *slash = 0;
+        if (dir_lookup(dcopy, dlen, dirp) >= 0) continue;
+        if (dir_ensure(dcopy, &dlen, dcap, dhcopy, (uint32_t)(dhsz / 4), dirp) >= 0) {
+            LOG("[fs] mod directory %s: made (the game's RomFS hasn't one)\n", dirp);
+            new_dirs++;
+        }
+    }
     // the file-meta table to extend: the override-patched copy if there is one
     const uint8_t *base_meta = ov_meta;
     uint8_t *tmp = NULL;
@@ -151,8 +219,9 @@ static void add_new_files(int fd, const uint64_t *h, const uint8_t *dmeta, uint6
         fstat(fd, &rs);
         ov_end = (rs.st_size + 0xF) & ~0xFull;
     }
-    uint64_t meta_at = ov_end;  // the new table first, then the new files' data
-    uint64_t data_at = (meta_at + nsz + 0xF) & ~0xFull;
+    uint64_t meta_at = ov_end;  // the new table first, then (with new directories) the directory table, then the data
+    uint64_t dmeta_at = (meta_at + nsz + 0xF) & ~0xFull;
+    uint64_t data_at = new_dirs ? (dmeta_at + dlen + 0xF) & ~0xFull : dmeta_at;
     uint32_t nb = (uint32_t)(hsz / 4);
     uint64_t o = fsz;
     int added = 0;
@@ -162,7 +231,7 @@ static void add_new_files(int fd, const uint64_t *h, const uint8_t *dmeta, uint6
         char *slash = strrchr(dirp, '/');
         const char *name = slash ? slash + 1 : nf[i].rel;
         if (slash) *slash = 0; else dirp[0] = 0;
-        int64_t dir = dir_lookup(dcopy, dsz, dirp);
+        int64_t dir = dir_lookup(dcopy, dlen, dirp);
         if (dir < 0) {
             LOG("[fs] mod file %s: directory not in the game's RomFS, skipped\n", nf[i].rel);
             mods_tally(nf[i].mod, MOD_SKIPPED);
@@ -190,20 +259,89 @@ static void add_new_files(int fd, const uint64_t *h, const uint8_t *dmeta, uint6
         data_at = (data_at + size + 0xF) & ~0xFull;
         added++;
     }
-    // the new table goes before the new data (keep the overlay list sorted by start)
-    if (ov_n == ov_cap) { ov_cap = ov_cap ? ov_cap * 2 : 256; ov = realloc(ov, sizeof *ov * ov_cap); }
-    memmove(ov + (ov_n - added) + 1, ov + (ov_n - added), sizeof *ov * added);
+    // the new tables go before the new data (keep the overlay list sorted by start)
+    int tables = new_dirs ? 2 : 1;
+    while (ov_n + tables > ov_cap) { ov_cap = ov_cap ? ov_cap * 2 : 256; ov = realloc(ov, sizeof *ov * ov_cap); }
+    memmove(ov + (ov_n - added) + tables, ov + (ov_n - added), sizeof *ov * added);
     ov[ov_n - added] = (Overlay){meta_at, nsz, NULL, -1, meta};
-    ov_n++;
+    if (new_dirs) ov[ov_n - added + 1] = (Overlay){dmeta_at, dlen, NULL, -1, dcopy};
+    ov_n += tables;
     ov_end = data_at;
     uint64_t fmeta_off = meta_at, fmeta_size = o;
     memcpy(head + 7 * 8, &fmeta_off, 8);
     memcpy(head + 8 * 8, &fmeta_size, 8);
+    if (new_dirs) {  // (the directory table moved past the image: it grew; its hash table changed in place)
+        memcpy(head + 3 * 8, &dmeta_at, 8);
+        memcpy(head + 4 * 8, &dlen, 8);
+        patches[npatches++] = (Patch){dhoff, dhsz, dhcopy};
+    } else {
+        patches[npatches++] = (Patch){h[3], dsz, dcopy};
+        free(dhcopy);
+    }
     patches[npatches++] = (Patch){0, 0x50, head};
-    patches[npatches++] = (Patch){h[3], dsz, dcopy};
     patches[npatches++] = (Patch){hoff, hsz, hcopy};
     free(nf);
     LOG("[fs] mods: %d new romfs files\n", added);
+}
+
+static int rom_update_files;  // (rom_index: files only an update's romfs has)
+
+// Odyssey 1.0.0's game code with an update's game files (a romfs that isn't 1.0.0's: a dump with the update merged
+// in, or 1.4.1's romfs next to 1.0.0's exefs). The code and its data don't match, and the game breaks where they
+// differ: TitleMenuScene::exeAppear (1.0.0) waits for the menu layout's "Boot" animation, which later versions'
+// Menu.szs doesn't have (BootAppear / BootWait / BootEnd instead), so it asks about the title Mario's animation one
+// tick into the title, before it has one: a null read in al::AnimPlayerSkl::isSklAnimEnd (exception at 0x8; a
+// 0.5.2 crash report, docs/crash-title-100-mixed-files.md). Said once, before the game runs, instead.
+static void rom_check_version(void) {
+    static const uint8_t v100[8] = {0x3c, 0xa1, 0x2d, 0xfa, 0xaf, 0x9c, 0x82, 0xda};
+    const Module *main = loader_module("main");
+    if (!game_is_odyssey() || !main || memcmp(main->build_id, v100, sizeof v100) || !rom_update_files) return;
+    if (getenv("ODYSSEY_ALLOW_MIXED_FILES")) {  // (tests)
+        LOG("[fs] 1.0.0 game code with an update's game files (ODYSSEY_ALLOW_MIXED_FILES: going on)\n");
+        return;
+    }
+    char msg[900];
+    snprintf(msg, sizeof msg,
+             "The game files don't match: the game code (exefs) is Super Mario Odyssey 1.0.0, but its romfs holds files "
+             "of a later update (%d files; 1.0.0's romfs has 4,636). The game crashes at the title screen this way.\n\n"
+             "Extract the game again from one version: the base game 1.0.0 alone, or 1.4.1 (the base game with the 1.4.1 "
+             "update applied, code and romfs).\n\nThen delete the folder \"extracted\" in %s and start Super Odyssey PC "
+             "Recomp again: the setup asks for the game files again, and builds the game code (a code mod on: it needs "
+             "1.0.0, so it doesn't run with 1.4.1).",
+             rom_nfiles, rt_data_root());
+    rt_fail(msg);
+}
+
+// A mod's archive (.szs) missing files the game's own copy has: those files from the game's copy (romfs_read.c,
+// sarc_fill_missing) - a mod made for another game version, such as the JumpManClub Brasil translation on 1.0.0
+// (no SelectBalloonListParts.msbt: a crash at start-up). NULL: the mod's file as it is. ODYSSEY_MOD_ARCHIVE_FILL=0: off.
+static uint8_t *mod_archive_fill(int fd, const RomFile *rf, const ModFile *m, size_t *out_n) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("ODYSSEY_MOD_ARCHIVE_FILL"); on = !e || atoi(e) != 0; }
+    size_t pl = strlen(rf->path);
+    if (!on || pl < 4 || strcasecmp(rf->path + pl - 4, ".szs") || m->size > (64u << 20) || rf->size > (64u << 20)) return NULL;
+    // (the game's text and layout archives only, where a translation made for another game version lacks files the game
+    // needs. A model's or a stage's archive stays as the mod made it: a mod may leave a file out on purpose - #124's
+    // InitDitherAnim taken out of a model came back from the game's copy. ODYSSEY_MOD_ARCHIVE_FILL=all: every archive)
+    static int all = -1;
+    if (all < 0) { const char *e = getenv("ODYSSEY_MOD_ARCHIVE_FILL"); all = e && !strcmp(e, "all"); }
+    const char *p = rf->path[0] == '/' ? rf->path + 1 : rf->path;
+    if (!all && strncasecmp(p, "LocalizedData/", 14) && strncasecmp(p, "LayoutData/", 11)) return NULL;
+    uint8_t *mraw = malloc(m->size ? m->size : 1), *oraw = malloc(rf->size ? rf->size : 1), *res = NULL;
+    int hf = open(m->host, O_RDONLY);
+    bool ok = hf >= 0 && pread(hf, mraw, m->size, 0) == (ssize_t)m->size && pread(fd, oraw, rf->size, (off_t)rf->off) == (ssize_t)rf->size;
+    if (hf >= 0) close(hf);
+    size_t mn = 0, odn = 0, sn = 0;
+    uint8_t *md = ok ? yaz0_decode(mraw, m->size, &mn) : NULL, *od = md ? yaz0_decode(oraw, rf->size, &odn) : NULL;
+    int added = 0;
+    uint8_t *sarc = od ? sarc_fill_missing(md, mn, od, odn, &sn, &added) : NULL;
+    if (sarc) {
+        res = yaz0_store(sarc, sn, mraw, out_n);
+        LOG("[fs] mods: %s: %d file%s from the game's own copy (not in the mod's: made for another game version)\n",
+            rf->path, added, added == 1 ? "" : "s");
+    }
+    free(sarc), free(od), free(md), free(oraw), free(mraw);
+    return res;
 }
 
 static void rom_index(int fd) {
@@ -233,6 +371,8 @@ static void rom_index(int fd) {
         strcpy(path, dir);
         strcat(path, name);
         rom_files[rom_nfiles++] = (RomFile){rom_data_off + data, size, path, (uint32_t)o};
+        // (files an update added: 1.4.1 has 336 files 1.0.0 doesn't, 1.0.0 none 1.4.1 doesn't - rom_check_version)
+        if (!strcmp(path, "EffectData/EffectPtclPatch.szs") || !strcmp(path, "EventData/BalloonGame.szs")) rom_update_files++;
         o += 0x20 + ((namelen + 3) & ~3u);
     }
     // Mods: replacement files are served from their mod's folder. The file-meta table is patched (in a copy) to point
@@ -254,15 +394,18 @@ static void rom_index(int fd) {
             fstat(fd, &rs);
             ov_end = (rs.st_size + 0xF) & ~0xFull;
         }
-        uint64_t rel = ov_end - rom_data_off, size = m->size;
+        size_t merged_n = 0;
+        uint8_t *merged = mod_archive_fill(fd, &rom_files[i], m, &merged_n);
+        uint64_t rel = ov_end - rom_data_off, size = merged ? merged_n : m->size;
         memcpy(ov_meta + rom_files[i].meta + 8, &rel, 8);
         memcpy(ov_meta + rom_files[i].meta + 0x10, &size, 8);
         if (ov_n == ov_cap) { ov_cap = ov_cap ? ov_cap * 2 : 256; ov = realloc(ov, sizeof *ov * ov_cap); }
         ov[ov_n].start = ov_end;
         ov[ov_n].size = size;
-        ov[ov_n].path = strdup(m->host);
+        ov[ov_n].path = merged ? NULL : strdup(m->host);
         ov[ov_n].fd = -1;
-        ov[ov_n].mem = NULL;
+        ov[ov_n].mem = merged;
+        ov[ov_n].owned = merged;
         ov_n++;
         ov_end = (ov_end + size + 0xF) & ~0xFull;
     }
@@ -286,6 +429,7 @@ static void rom_index(int fd) {
                  rom_nfiles, rt_data_root());
         rt_fail(msg);
     }
+    rom_check_version();
 }
 
 // Virtual RomFS image read: original bytes, with the patched file table and appended replacement files.
@@ -294,9 +438,13 @@ static ssize_t romfs_read(int fd, uint8_t *dst, uint64_t size, uint64_t off) {
     uint64_t done = 0;
     while (done < size) {
         uint64_t o = off + done, n = size - done;
-        if (o >= ov[0].start) {  // appended region
-            int i = 0;
-            while (i < ov_n && !(o >= ov[i].start && o < ov[i].start + ((ov[i].size + 0xF) & ~0xFull))) i++;
+        if (o >= ov[0].start) {  // appended region (ov[].start is monotonically increasing: binary search)
+            int lo = 0, hi = ov_n;
+            while (lo + 1 < hi) {
+                int mid = (lo + hi) >> 1;
+                if (ov[mid].start <= o) lo = mid; else hi = mid;
+            }
+            int i = (o >= ov[lo].start && o < ov[lo].start + ((ov[lo].size + 0xF) & ~0xFull)) ? lo : ov_n;
             if (i == ov_n) { memset(dst + done, 0, n); done += n; break; }
             uint64_t in = o - ov[i].start, avail = ((ov[i].size + 0xF) & ~0xFull) - in;
             if (n > avail) n = avail;
@@ -305,8 +453,15 @@ static ssize_t romfs_read(int fd, uint8_t *dst, uint64_t size, uint64_t off) {
                 r = in < ov[i].size ? (ssize_t)(n < ov[i].size - in ? n : ov[i].size - in) : 0;
                 memcpy(dst + done, ov[i].mem + in, (size_t)r);
             } else {
-                if (ov[i].fd < 0) ov[i].fd = open(ov[i].path, O_RDONLY);
-                r = in < ov[i].size ? pread(ov[i].fd, dst + done, n < ov[i].size - in ? n : ov[i].size - in, (off_t)in) : 0;
+                static pthread_mutex_t ov_fd_lock = PTHREAD_MUTEX_INITIALIZER;
+                int ofd = ov[i].fd;
+                if (ofd < 0) {
+                    pthread_mutex_lock(&ov_fd_lock);
+                    if (ov[i].fd < 0 && ov[i].path) ov[i].fd = open(ov[i].path, O_RDONLY);
+                    ofd = ov[i].fd;
+                    pthread_mutex_unlock(&ov_fd_lock);
+                }
+                r = (ofd >= 0 && in < ov[i].size) ? pread(ofd, dst + done, n < ov[i].size - in ? n : ov[i].size - in, (off_t)in) : 0;
             }
             if (r < 0) r = 0;
             if ((uint64_t)r < n) memset(dst + done + r, 0, n - r);
@@ -339,11 +494,107 @@ const char *romfs_file_at(uint64_t off) {
     return NULL;
 }
 
+// ------------------------------------------------------------------ objects and their host handles
+// Every object fs.c hands out keeps its host handle (an fd, a DIR) on the Service's state until the guest's last
+// reference goes: runtime/ipc.c service_release calls on_close then. A close can come while a request on the object
+// runs (a domain object's id closed from another session), so the state is not freed under that request: the request
+// takes it (busy++), the close marks it (closed), and the last one out frees it.
+typedef struct HostObj {
+    int busy;     // requests using it now
+    bool closed;  // the guest closed it: the last request frees it (or the close does, when none runs)
+    struct HostObj *next;                 // every live object with a host handle (fs_reset closes them)
+    void (*close_host)(struct HostObj *);  // closes the handle, leaving it -1 / NULL
+} HostObj;
+
+static pthread_mutex_t hostobj_lock = PTHREAD_MUTEX_INITIALIZER;
+static HostObj *hostobjs;  // (guarded by hostobj_lock)
+
+// A new IFile / IDirectory: tracked so an in-place reboot closes its host handle even though kernel_reset leaks the
+// Service that owns it (no on_close then).
+static void hostobj_track(HostObj *o, void (*close_host)(HostObj *)) {
+    o->close_host = close_host;
+    pthread_mutex_lock(&hostobj_lock);
+    o->next = hostobjs;
+    hostobjs = o;
+    pthread_mutex_unlock(&hostobj_lock);
+}
+
+static void hostobj_untrack(HostObj *o) {
+    pthread_mutex_lock(&hostobj_lock);
+    for (HostObj **p = &hostobjs; *p; p = &(*p)->next)
+        if (*p == o) {
+            *p = o->next;
+            break;
+        }
+    pthread_mutex_unlock(&hostobj_lock);
+}
+
+// Free a state no request uses any more (its host handle already closed, or closed here).
+static void hostobj_free(HostObj *o, void (*free_state)(HostObj *)) {
+    hostobj_untrack(o);
+    free_state(o);
+}
+
+// A request takes its state for its length; NULL: the guest has closed the object.
+static HostObj *hostobj_take(Service *s) {
+    pthread_mutex_lock(&hostobj_lock);
+    HostObj *o = s->state;
+    if (o && !o->closed) o->busy++;
+    else o = NULL;
+    pthread_mutex_unlock(&hostobj_lock);
+    return o;
+}
+
+// The end of a request: the last user of a closed object frees it.
+static void hostobj_put(HostObj *o, void (*free_state)(HostObj *)) {
+    pthread_mutex_lock(&hostobj_lock);
+    bool free_now = --o->busy <= 0 && o->closed;
+    pthread_mutex_unlock(&hostobj_lock);
+    if (free_now) hostobj_free(o, free_state);
+}
+
+// on_close: no new request can take it; a request still inside frees it when it returns.
+static void hostobj_close(Service *s, void (*free_state)(HostObj *)) {
+    pthread_mutex_lock(&hostobj_lock);
+    HostObj *o = s->state;
+    s->state = NULL;
+    bool free_now = false;
+    if (o) {
+        o->closed = true;
+        free_now = o->busy == 0;
+    }
+    pthread_mutex_unlock(&hostobj_lock);
+    if (free_now) hostobj_free(o, free_state);
+}
+
+// Reboot (RT_ON_RESET, after every guest thread stopped): close the host handles the objects still hold. The state
+// itself stays allocated - a leaked Service still points at it - marked closed, so a later on_close frees it without
+// closing the handle a second time (that fd number may be a new file's by then).
+static void hostobjs_close_all(void) {
+    pthread_mutex_lock(&hostobj_lock);
+    for (HostObj *o = hostobjs; o; o = o->next) {
+        if (o->closed) continue;
+        o->closed = true;
+        if (o->busy == 0 && o->close_host) o->close_host(o);  // (busy: that request's put closes it)
+    }
+    hostobjs = NULL;
+    pthread_mutex_unlock(&hostobj_lock);
+}
+
 // ------------------------------------------------------------------ IStorage (raw RomFS image)
-typedef struct { int fd; uint64_t size; } Storage;
+typedef struct { HostObj o; int fd; uint64_t size; } Storage;
+
+// (the fd is romfs_fd, the service's own: fs_reset closes it, a Storage object never does)
+static void storage_free(HostObj *o) { free(o); }
+
+static void storage_close(Service *s) { hostobj_close(s, storage_free); }
 
 static void storage(Service *s, IpcReq *req, IpcResp *resp) {
-    Storage *st = s->state;
+    Storage *st = (Storage *)hostobj_take(s);
+    if (!st) {
+        resp->result = FS_INVALID_HANDLE;  // (the guest closed it while this request ran)
+        return;
+    }
     switch (req->cmd) {
     case 0: {  // Read(offset, size) -> B buffer
         uint64_t off = IN(uint64_t, 0), size = IN(uint64_t, 8);
@@ -369,6 +620,7 @@ static void storage(Service *s, IpcReq *req, IpcResp *resp) {
     case 4: OUT(uint64_t, 0) = ov_n ? ov_end : st->size; resp_size(resp, 8); break;  // GetSize
     default: LOG("[fs] IStorage cmd %u (ok)\n", req->cmd);
     }
+    hostobj_put(&st->o, storage_free);
 }
 
 static Service *open_romfs_storage(void) {
@@ -386,13 +638,54 @@ static Service *open_romfs_storage(void) {
     struct stat sb;
     fstat(romfs_fd, &sb);
     st->size = sb.st_size;
-    return service_new("IStorage(romfs)", storage, st);
+    Service *svc = service_new("IStorage(romfs)", storage, st);
+    svc->on_close = storage_close;
+    return svc;
 }
 
 // ------------------------------------------------------------------ host-directory filesystem
-typedef struct { char root[1024]; } HostFs;
-typedef struct { int fd; char path[1100]; } HostFile;
-typedef struct { DIR *d; char path[1024]; int mode; } HostDir;
+typedef struct { HostObj o; char root[1024]; } HostFs;
+typedef struct { HostObj o; int fd; char path[1100]; } HostFile;
+typedef struct { HostObj o; DIR *d; char path[1024]; int mode; } HostDir;
+
+static void hostfs_free(HostObj *o) { free(o); }  // (a path, no host handle)
+
+static void hostfile_close_host(HostObj *o) {
+    HostFile *f = (HostFile *)o;
+    if (f->fd >= 0) close(f->fd);
+    f->fd = -1;
+}
+
+static void hostdir_close_host(HostObj *o) {
+    HostDir *d = (HostDir *)o;
+    if (d->d) closedir(d->d);
+    d->d = NULL;
+}
+
+static void hostfile_free(HostObj *o) {
+    hostfile_close_host(o);
+    free(o);
+}
+
+static void hostdir_free(HostObj *o) {
+    hostdir_close_host(o);
+    free(o);
+}
+
+static void hostfs_close(Service *s) { hostobj_close(s, hostfs_free); }
+
+static void hostfile_close(Service *s) { hostobj_close(s, hostfile_free); }
+
+static void hostdir_close(Service *s) { hostobj_close(s, hostdir_free); }
+
+// tests/fs_hostfs_test.c and tests/win_fs_test.c drive these handlers directly and need the host fd the guest never
+// sees, and the reboot hook (RT_ON_RESET's fs_reset is static).
+int test_fs_file_fd(Service *s) {
+    HostFile *f = s->state;
+    return f ? f->fd : -1;
+}
+
+void test_fs_reset(void) { fs_reset(); }
 
 static const char *in_path(IpcReq *req, int i) {
     if (i < req->nx) return (const char *)(uintptr_t)req->x[i].addr;
@@ -408,11 +701,19 @@ static uint32_t errno_result(void) {
     if (errno == ENOENT || errno == ENOTDIR) return FS_PATH_NOT_FOUND;
     if (errno == EEXIST) return FS_PATH_EXISTS;
     if (errno == ENOTEMPTY) return FS_NOT_EMPTY;
+    // Windows reports a file still open elsewhere (or one it can't share) as EACCES on unlink / rename; the console
+    // says the target is locked. A file the guest read and then deletes or rewrites answered the catch-all 0x1f4002,
+    // which the SDK's nn::fs::DeleteFile turns into an abort. EPERM / EBUSY are the same case elsewhere.
+    if (errno == EACCES || errno == EPERM || errno == EBUSY) return FS_TARGET_LOCKED;
     return MAKE_RESULT(2, 4000);
 }
 
 static void file(Service *s, IpcReq *req, IpcResp *resp) {
-    HostFile *f = s->state;
+    HostFile *f = (HostFile *)hostobj_take(s);
+    if (!f) {
+        resp->result = FS_INVALID_HANDLE;  // (the guest closed it while this request ran)
+        return;
+    }
     switch (req->cmd) {
     case 0: {  // Read(option, offset, size) -> B
         int64_t off = IN(int64_t, 8), size = IN(int64_t, 16);
@@ -450,10 +751,15 @@ static void file(Service *s, IpcReq *req, IpcResp *resp) {
     }
     default: LOG("[fs] IFile cmd %u (ok)\n", req->cmd);
     }
+    hostobj_put(&f->o, hostfile_free);
 }
 
 static void directory(Service *s, IpcReq *req, IpcResp *resp) {
-    HostDir *d = s->state;
+    HostDir *d = (HostDir *)hostobj_take(s);
+    if (!d) {
+        resp->result = FS_INVALID_HANDLE;  // (the guest closed it while this request ran)
+        return;
+    }
     switch (req->cmd) {
     case 0: {  // Read -> B buffer of 0x310-byte entries
         IpcBuf *b = out_buf(req, 0);
@@ -500,6 +806,7 @@ static void directory(Service *s, IpcReq *req, IpcResp *resp) {
         break;
     }
     }
+    hostobj_put(&d->o, hostdir_free);
 }
 
 static int rm_rf(const char *p, bool keep_root) {
@@ -517,7 +824,11 @@ static int rm_rf(const char *p, bool keep_root) {
 }
 
 static void filesystem(Service *s, IpcReq *req, IpcResp *resp) {
-    HostFs *fs = s->state;
+    HostFs *fs = (HostFs *)hostobj_take(s);
+    if (!fs) {
+        resp->result = FS_INVALID_HANDLE;  // (the guest closed it while this request ran)
+        return;
+    }
     char p[2048], p2[2048];
     host_path(fs, in_path(req, 0), p, sizeof p);
     switch (req->cmd) {
@@ -550,7 +861,10 @@ static void filesystem(Service *s, IpcReq *req, IpcResp *resp) {
         HostFile *f = calloc(1, sizeof *f);
         f->fd = fd;
         strlcpy(f->path, p, sizeof f->path);
-        ipc_return_object(resp, service_new("IFile", file, f));
+        hostobj_track(&f->o, hostfile_close_host);
+        Service *svc = service_new("IFile", file, f);
+        svc->on_close = hostfile_close;
+        ipc_return_object(resp, svc);
         break;
     }
     case 9: {  // OpenDirectory(mode)
@@ -560,7 +874,10 @@ static void filesystem(Service *s, IpcReq *req, IpcResp *resp) {
         hd->d = d;
         hd->mode = (int)IN(uint32_t, 0);
         snprintf(hd->path, sizeof hd->path, "%s", p);
-        ipc_return_object(resp, service_new("IDirectory", directory, hd));
+        hostobj_track(&hd->o, hostdir_close_host);
+        Service *svc = service_new("IDirectory", directory, hd);
+        svc->on_close = hostdir_close;
+        ipc_return_object(resp, svc);
         break;
     }
     case 10: break;  // Commit
@@ -569,6 +886,7 @@ static void filesystem(Service *s, IpcReq *req, IpcResp *resp) {
     case 14: memset(resp->data, 0, 0x20); resp_size(resp, 0x20); break;
     default: LOG("[fs] IFileSystem cmd %u (ok)\n", req->cmd);
     }
+    hostobj_put(&fs->o, hostfs_free);
 }
 
 static Service *open_host_fs(const char *sub) {
@@ -581,7 +899,9 @@ static Service *open_host_fs(const char *sub) {
         if (*q == '/') { *q = 0; mkdir(cmd, 0755); *q = '/'; }
     mkdir(cmd, 0755);
     LOG("[fs] mounted host directory %s\n", fs->root);
-    return service_new("IFileSystem", filesystem, fs);
+    Service *svc = service_new("IFileSystem", filesystem, fs);
+    svc->on_close = hostfs_close;
+    return svc;
 }
 
 // ------------------------------------------------------------------ fsp-srv

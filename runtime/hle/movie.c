@@ -20,6 +20,7 @@
 
 #include "../hle.h"
 #include "../settings.h"
+#include "movie_blank.h"
 
 #define MOVIE_EOS 4u
 
@@ -195,6 +196,12 @@ static void signal_guest_event(Cpu *c, uint64_t event) {
 }
 
 static void ok(Cpu *c) { c->x[0] = 0; }
+// ODYSSEY_LOG_MOVIE=1: seeks, the end of a file, and the decoder's input around the end (looping videos, #200)
+static bool movie_dbg(void) {
+    static int v = -1;
+    if (v < 0) v = getenv("ODYSSEY_LOG_MOVIE") != NULL;
+    return v;
+}
 
 // ------------------------------------------------------------------ Extractor
 typedef struct {
@@ -204,7 +211,52 @@ typedef struct {
     AVPacket *pkt;
     bool have_pkt, eof;
     bool skippable;  // the launch opening (forced on the first launch, no save yet): A / B / + ends it
+    AVIOContext *blank_io;  // reading k_blank_movie (a video missing from the install), else NULL
+    int64_t blank_pos;
 } Extractor;
+
+// k_blank_movie read from memory, for a video the install lacks
+static int blank_read(void *o, uint8_t *buf, int n) {
+    Extractor *e = o;
+    int64_t left = (int64_t)sizeof k_blank_movie - e->blank_pos;
+    if (left <= 0) return AVERROR_EOF;
+    if (n > left) n = (int)left;
+    memcpy(buf, k_blank_movie + e->blank_pos, n);
+    e->blank_pos += n;
+    return n;
+}
+static int64_t blank_seek(void *o, int64_t off, int whence) {
+    Extractor *e = o;
+    if (whence & AVSEEK_SIZE) return sizeof k_blank_movie;
+    whence &= ~AVSEEK_FORCE;
+    int64_t to = whence == SEEK_SET ? off : whence == SEEK_CUR ? e->blank_pos + off
+               : whence == SEEK_END ? (int64_t)sizeof k_blank_movie + off : -1;
+    if (to < 0 || to > (int64_t)sizeof k_blank_movie) return -1;
+    return e->blank_pos = to;
+}
+static void ex_close(Extractor *e) {
+    if (!e->fmt && !e->blank_io) return;
+    kernel_ungated_begin();
+    if (e->fmt) avformat_close_input(&e->fmt);
+    if (e->blank_io) { av_freep(&e->blank_io->buffer); avio_context_free(&e->blank_io); }
+    kernel_ungated_end();
+}
+static bool ex_open_blank(Extractor *e) {
+    ex_close(e);
+    uint8_t *buf = av_malloc(4096);
+    e->blank_pos = 0;
+    e->blank_io = buf ? avio_alloc_context(buf, 4096, 0, e, blank_read, NULL, blank_seek) : NULL;
+    if (!e->blank_io) { av_free(buf); return false; }
+    e->fmt = avformat_alloc_context();
+    if (!e->fmt) { ex_close(e); return false; }
+    e->fmt->pb = e->blank_io;
+    e->fmt->flags |= AVFMT_FLAG_CUSTOM_IO;
+    if (avformat_open_input(&e->fmt, NULL, NULL, NULL) < 0 || avformat_find_stream_info(e->fmt, NULL) < 0) {
+        ex_close(e);
+        return false;
+    }
+    return true;
+}
 
 static bool g_skip_held;           // ex_fill: A / B held at the last look
 static double g_skip_pressed_at;    // when they were pressed (0 = not yet)
@@ -238,10 +290,14 @@ static void ex_fill(Extractor *e) {
         }
         g_skip_held = held, g_skip_pressed_at = pressed_at;
     }
-    while (!e->have_pkt && !e->eof) {
-        if (av_read_frame(e->fmt, e->pkt) < 0) { e->eof = true; break; }
-        if (e->selected & (1ull << e->pkt->stream_index)) e->have_pkt = true;
-        else av_packet_unref(e->pkt);
+    if (!e->have_pkt && !e->eof) {
+        kernel_ungated_begin();
+        while (!e->have_pkt && !e->eof) {
+            if (av_read_frame(e->fmt, e->pkt) < 0) { e->eof = true; if (movie_dbg()) LOG("[movie] end of file\n"); break; }
+            if (e->selected & (1ull << e->pkt->stream_index)) e->have_pkt = true;
+            else av_packet_unref(e->pkt);
+        }
+        kernel_ungated_end();
     }
 }
 
@@ -253,11 +309,26 @@ static void ex_set_data_source(Cpu *c) {
     char host[1024];
     snprintf(host, sizeof host, "%s/%s", g_romfs_dir, rel ? rel : "");
     LOG("[movie] open %s -> %s\n", path ? path : "(null)", host);
-    if (avformat_open_input(&e->fmt, host, NULL, NULL) < 0 || avformat_find_stream_info(e->fmt, NULL) < 0) {
-        LOG("[movie] cannot open %s\n", host);
-        c->x[0] = 1;
-        return;
+    // ODYSSEY_MOVIE_MISSING=<part of a name> (tests): that video acts as missing from the install (#124)
+    const char *miss = getenv("ODYSSEY_MOVIE_MISSING");
+    bool fake_missing = miss && *miss && rel && strstr(rel, miss);
+    // Release the core gate while FFmpeg opens/probes the MP4 file so high-priority movie threads (prio 43)
+    // never lock the game main thread (prio 44) out of Core 0 for 25-35 ms on the World Map.
+    kernel_ungated_begin();
+    bool opened = !fake_missing && avformat_open_input(&e->fmt, host, NULL, NULL) >= 0 && avformat_find_stream_info(e->fmt, NULL) >= 0;
+    if (!opened) {
+        // (the game's player crashes on a video it can't open, #124: a second of black instead)
+        static int warned;
+        if (!ex_open_blank(e)) {
+            kernel_ungated_end();
+            LOG("[movie] cannot open %s\n", host);
+            c->x[0] = 1;
+            return;
+        }
+        LOG("[movie] cannot open %s: black instead%s\n", host,
+            warned++ ? "" : " (this install has none of the game's videos: delete the extracted folder and start again with your game files)");
     }
+    kernel_ungated_end();
     e->pkt = av_packet_alloc();
     e->ntracks = 0;
     // the opening at launch can always be skipped, vanilla and randomizer (with no save yet the game forces it)
@@ -308,10 +379,15 @@ static void ex_select_track(Cpu *c) {
     c->x[0] = 0;
 }
 
+// The end of the file: movie::Status 0x2000, end of stream. The game's player (1.4.1 0x7000458940) loops a looping
+// video only on that status - its extractor seeked back to 0 (SeekTo) and read on; any other status sends the decoder
+// the end of the stream. With 1 here, a looping video played once and its screen stayed blank (#200: the cake video in
+// Shiveria Town's hall), the player sending the end of the stream for ever.
+#define MOVIE_STATUS_END_OF_STREAM 0x2000
 static void ex_get_sample_track(Cpu *c) {
     Extractor *e = self_state(c);
     ex_fill(e);
-    if (!e->have_pkt) { c->x[0] = 1; return; }
+    if (!e->have_pkt) { c->x[0] = e->eof ? MOVIE_STATUS_END_OF_STREAM : 1; return; }
     uint64_t t = 0;
     for (int i = 0; i < e->ntracks; i++) if (e->map[i] == e->pkt->stream_index) t = (uint64_t)i;
     *(uint64_t *)(uintptr_t)c->x[1] = t;
@@ -322,7 +398,7 @@ static void ex_read(Cpu *c) {
     Extractor *e = self_state(c);
     MBuffer b = buf_load(c->x[1]);
     ex_fill(e);
-    if (!e->have_pkt) { c->x[0] = 1; return; }
+    if (!e->have_pkt) { c->x[0] = e->eof ? MOVIE_STATUS_END_OF_STREAM : 1; return; }
     uint32_t n = (uint32_t)e->pkt->size;
     if (n > b.capacity) { LOG("[movie] packet %u > buffer %llu\n", n, b.capacity); n = (uint32_t)b.capacity; }
     memcpy((void *)(uintptr_t)b.base, e->pkt->data, n);
@@ -354,7 +430,8 @@ static void ex_seek(Cpu *c) {
     if (!e->fmt) { c->x[0] = 1; return; }
     if (e->have_pkt) { av_packet_unref(e->pkt); e->have_pkt = false; }
     e->eof = false;
-    av_seek_frame(e->fmt, -1, (int64_t)c->x[1], AVSEEK_FLAG_BACKWARD);
+    int sr = av_seek_frame(e->fmt, -1, (int64_t)c->x[1], AVSEEK_FLAG_BACKWARD);
+    if (movie_dbg()) LOG("[movie] seek to %lld us (mode %llu): %d\n", (long long)c->x[1], (unsigned long long)c->x[2], sr);
     c->x[0] = 0;
 }
 
@@ -381,7 +458,7 @@ static void movie_track(int kind, void *p, bool add) {
 
 static void ex_dtor(Cpu *c) {
     Extractor *e = self_state(c);
-    if (e && e->fmt) avformat_close_input(&e->fmt);
+    if (e) ex_close(e);
     if (e) movie_track(0, e, false);
     c->x[0] = 0;
 }
@@ -503,7 +580,10 @@ static void dec_configure(Cpu *c) {
     d->ctx = avcodec_alloc_context3(codec);
     avcodec_parameters_to_context(d->ctx, p);
     d->ctx->thread_count = 4;
-    if (avcodec_open2(d->ctx, codec, NULL) < 0) { LOG("[movie] cannot open decoder\n"); c->x[0] = 1; return; }
+    kernel_ungated_begin();
+    int open_rc = avcodec_open2(d->ctx, codec, NULL);
+    kernel_ungated_end();
+    if (open_rc < 0) { LOG("[movie] cannot open decoder\n"); c->x[0] = 1; return; }
     d->frame = av_frame_alloc();
     d->pkt = av_packet_alloc();
     d->video = p->codec_type == AVMEDIA_TYPE_VIDEO;
@@ -684,6 +764,12 @@ static void dec_send_input(Cpu *c) {
     int idx = (int)c->x[1], off = (int)c->x[2], size = (int)c->x[3];
     int64_t time = (int64_t)c->x[4];
     uint32_t flags = (uint32_t)c->x[5];
+    if (movie_dbg()) {
+        static int n;
+        if ((flags || size <= 0 || n_frames >= 620) && n++ < 80)
+            LOG("[movie] %s send: idx %d size %d time %lld flags %x (frames %llu, lr %llx)\n", d->video ? "video" : "audio", idx, size,
+                (long long)time, flags, (unsigned long long)n_frames, (unsigned long long)c->x[30]);
+    }
     // The decode is host work, done in the game's decoder thread: its emulated core is handed on meanwhile, as the
     // Switch's hardware decoder runs beside the CPU. Held, the thread kept the game's main thread waiting for its core
     // while a tutorial video played: Cap Kingdom ran ~50 FPS for its first seconds (kernel.c core gates).
@@ -730,6 +816,11 @@ static void dec_acquire_output(Cpu *c) {
     memmove(d->ready, d->ready + 1, --d->nready * sizeof *d->ready);
     int remaining = d->nready;
     pthread_mutex_unlock(&d->lock);
+    if (movie_dbg() && (r.flags & MOVIE_EOS)) {
+        static int n;
+        if (n++ < 6) LOG("[movie] %s output: end of stream handed out (time %lld, lr %llx)\n", d->video ? "video" : "audio",
+                         (long long)r.time, (unsigned long long)c->x[30]);
+    }
     *(int32_t *)(uintptr_t)c->x[1] = r.idx;
     if (c->x[2]) *(int64_t *)(uintptr_t)c->x[2] = r.time;
     if (c->x[3]) *(uint32_t *)(uintptr_t)c->x[3] = r.flags;
@@ -799,6 +890,7 @@ static void dec_dtor(Cpu *c) {
     Decoder *d = self_state(c);
     if (!d) { c->x[0] = 0; return; }
     dec_stop(c);
+    kernel_ungated_begin();
     pthread_mutex_lock(&d->lock);
     if (d->ctx) avcodec_free_context(&d->ctx);
     for (int i = 0; i < NIN; i++) buf_put(d->in_mem[i], d->in_cap), d->in_mem[i] = NULL;
@@ -810,6 +902,7 @@ static void dec_dtor(Cpu *c) {
     if (d->sws) sws_freeContext(d->sws), d->sws = NULL;
     free(d->rgba), d->rgba = NULL;
     pthread_mutex_unlock(&d->lock);
+    kernel_ungated_end();
     movie_track(1, d, false);  // (d itself stays: the game's object may still point at it)
     c->x[0] = 0;
 }
@@ -820,7 +913,7 @@ static uint64_t g_ex_vt2, g_dec_vt2;  // (Odyssey's library version, below)
 RT_ON_RESET(movie_reset) {
     for (int i = 0; i < MAX_MOVIE_OBJS; i++) {
         Extractor *e = g_movie_objs[0][i];
-        if (e && e->fmt) avformat_close_input(&e->fmt);
+        if (e) ex_close(e);
         Decoder *d = g_movie_objs[1][i];
         if (d && d->ctx) avcodec_free_context(&d->ctx);
         g_movie_objs[0][i] = g_movie_objs[1][i] = NULL;
@@ -891,11 +984,19 @@ HLE_FUNC("_ZN5movie9ExtractorC1ENS_13ContainerTypeENS_9CacheSizeE", movie_extrac
     movie_track(0, e, true);
 }
 
+static void dec_slot_log(Cpu *c, int slot) {
+    if (movie_dbg()) LOG("[movie] decoder slot %d called (x1 %llx x2 %llx)\n", slot, (unsigned long long)c->x[1], (unsigned long long)c->x[2]);
+    c->x[0] = 0;
+}
+static void dec_slot7(Cpu *c) { dec_slot_log(c, 7); }
+static void dec_slot8(Cpu *c) { dec_slot_log(c, 8); }
+static void dec_slot16(Cpu *c) { dec_slot_log(c, 16); }
+
 HLE_FUNC("_ZN5movie7DecoderC1ENS_11DecoderTypeENS_19DecoderOutputFormatE", movie_decoder_ctor2) {
     if (!g_dec_vt2) {
         HostFn f[19] = {dec_dtor, dec_dtor, dec_configure, dec_register_events, dec_get_output_format,
-                        dec_start, dec_stop, ok, ok, dec_acquire_input, dec_get_input_buffer, dec_send_input,
-                        dec_acquire_output, dec_get_output_buffer, dec_output_buffer_size, dec_release_output, ok,
+                        dec_start, dec_stop, dec_slot7, dec_slot8, dec_acquire_input, dec_get_input_buffer, dec_send_input,
+                        dec_acquire_output, dec_get_output_buffer, dec_output_buffer_size, dec_release_output, dec_slot16,
                         movie_log_slot, dec_get_output_buffer_format};
         g_dec_vt2 = make_vtable(f, 19, "Decoder2");
     }

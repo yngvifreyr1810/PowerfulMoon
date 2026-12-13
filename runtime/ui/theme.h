@@ -1,30 +1,63 @@
-// Super Odyssey PC Recomp's look (runtime/ui): one palette for the start page, the menu, its option rows, the Controls
-// page, the on-screen keyboard. Since 0.4.1 (owner 2026-11-17: "same black and red, just more modern and easy to use"):
-// solid charcoal panels and surfaces, white text with a calm grey for the secondary, and red as the colour of action -
-// the primary button filled red, the selected row and sidebar entry tinted red with a red bar on their left.
+// Super Odyssey PC Recomp's look (runtime/ui): unified obsidian + Mario Red + Coin Gold palette
+// across the start page, in-game settings menu, option rows, controls page, and on-screen keyboard.
 // (The icon keeps its pipe green: tools/make_icon.py.)
 #pragma once
 #include "imgui.h"
 
 #define THEME_RGB(r, g, b, a) ImVec4((r) / 255.0f, (g) / 255.0f, (b) / 255.0f, (a))
-// the palette
-static const ImVec4 kPanelV = THEME_RGB(14, 14, 17, 0.97f);         // the menu window, the start page's card
-static const ImVec4 kSidebarV = THEME_RGB(23, 23, 28, 1);           // the menu's sidebar (categories), info boxes
-static const ImVec4 kSurfaceV = THEME_RGB(29, 29, 34, 1);           // fields, buttons, rows
-static const ImVec4 kSurfaceHoverV = THEME_RGB(40, 40, 47, 1);      // ... under the mouse
-static const ImVec4 kAccentV = THEME_RGB(229, 37, 33, 1);           // red: the primary button, the selection's bar
-static const ImVec4 kAccentHotV = THEME_RGB(244, 62, 56, 1);        // ... the primary button under the mouse / cursor
-static const ImVec4 kAccentTintV = THEME_RGB(229, 37, 33, 0.17f);   // the selected row / sidebar entry
-static const ImVec4 kAccentDeepV = THEME_RGB(176, 24, 22, 1);       // pressed
-static const ImVec4 kAccentSoftV = THEME_RGB(255, 255, 255, 1);     // a value that isn't the default (white)
-static const ImVec4 kTextV = THEME_RGB(255, 255, 255, 1);
-static const ImVec4 kTextDimV = THEME_RGB(168, 168, 178, 1);        // secondary text, categories not shown
-static const ImVec4 kTextOffV = THEME_RGB(98, 98, 108, 1);          // greyed out
-static const ImVec4 kLineV = THEME_RGB(255, 255, 255, 0.08f);       // separators
-static const ImVec4 kWarnV = THEME_RGB(224, 154, 43, 1);            // a conflict (one key bound twice)
 
-static inline ImU32 theme_u32(ImVec4 c, float alpha = -1) {
+// The colours in use: the game's Options screen's (#130, owner 2026-12-11: the black look is gone) - a light page, dark
+// text, square white bars, a gold-lined white footer - or the same look dark (System > "Dark mode", menu_dark).
+struct Theme {
+    bool game;              // the game's look
+    bool dark;              // its dark version
+    float round;            // corner radii, times this
+    ImVec4 panel;           // main menu canvas & start card
+    ImVec4 sidebar;         // tab bar, description card, info boxes
+    ImVec4 surface;         // option rows, secondary buttons
+    ImVec4 surface_hover;   // hovered / focused row band
+    ImVec4 box, box_hot;    // value control pill, and hovered / focused
+    ImVec4 accent, accent_hot, accent_deep, accent_rest, accent_tint;  // primary (CTAs, highlights, sliders): rest, hover, pressed, muted, subtle
+    ImVec4 accent_soft;     // text for non-default bindings
+    ImVec4 gold;            // focus ring, active underline, slider fill
+    ImVec4 coin;            // badges & modified marks
+    ImVec4 restart_bg;      // restart banner fill
+    ImVec4 text, text_dim, text_off;  // text; secondary text, inactive tabs; greyed-out controls
+    ImVec4 line, rim;       // separators; 1px card rim
+    ImVec4 warn;            // warnings, conflicts, restart notice
+    ImVec4 footer, footer_ink;  // (the game's look) the hint bar's white and its gold line, icons and words
+    ImVec4 glass;           // a light film over the surface: hovered tab, alternate table rows, scroll bars
+};
+extern const Theme *g_theme;                       // option_rows.mm
+extern const Theme k_theme_game, k_theme_dark;
+// Takes the look the player chose (light: a page drawn as one of the game's own, always light); true when it changed
+bool theme_pick(bool light);
+#define kPanelV        (g_theme->panel)
+#define kSidebarV      (g_theme->sidebar)
+#define kSurfaceV      (g_theme->surface)
+#define kSurfaceHoverV (g_theme->surface_hover)
+#define kBoxV          (g_theme->box)
+#define kBoxHotV       (g_theme->box_hot)
+#define kAccentV       (g_theme->accent)
+#define kAccentHotV    (g_theme->accent_hot)
+#define kAccentDeepV   (g_theme->accent_deep)
+#define kAccentRestV   (g_theme->accent_rest)
+#define kAccentTintV   (g_theme->accent_tint)
+#define kAccentSoftV   (g_theme->accent_soft)
+#define kGoldV         (g_theme->gold)
+#define kCoinV         (g_theme->coin)
+#define kRestartBgV    (g_theme->restart_bg)
+#define kTextV         (g_theme->text)
+#define kTextDimV      (g_theme->text_dim)
+#define kTextOffV      (g_theme->text_off)
+#define kLineV         (g_theme->line)
+#define kRimV          (g_theme->rim)
+#define kWarnV         (g_theme->warn)
+#define kRound         (g_theme->round)
+
+static inline ImU32 theme_u32(ImVec4 c, float alpha = -1) {  // (faded with the window: the style's Alpha)
     if (alpha >= 0) c.w = alpha;
+    if (ImGui::GetCurrentContext()) c.w *= ImGui::GetStyle().Alpha;
     return ImGui::ColorConvertFloat4ToU32(c);
 }
 #define kAccent theme_u32(kAccentV)
@@ -32,6 +65,9 @@ static inline ImU32 theme_u32(ImVec4 c, float alpha = -1) {
 #define kText theme_u32(kTextV)
 #define kTextDim theme_u32(kTextDimV)
 #define kTextOff theme_u32(kTextOffV)
+#define kGold theme_u32(kGoldV)
+#define kCoin theme_u32(kCoinV)
+#define kRim theme_u32(kRimV)
 
 // The icon's pipe (tools/make_icon.py) in a square of `size` at p: a green pipe with its wider lip, a light stripe and
 // a dark shade, and a small gold star above it. bg: the colour behind it (unused, kept for the callers).

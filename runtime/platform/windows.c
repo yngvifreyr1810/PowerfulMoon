@@ -17,75 +17,13 @@
 #include "../rt.h"  // (GUEST / HEAP addresses: plat_mem_map_log)
 
 // ---- guest address space
-// The window is reserved up front and committed per region (plat_commit from the loader / kernel). Anything
-// the guest touches outside a committed region is committed on its first access by the exception handler
-// below, so the window behaves like macOS's all-RW reservation. The OS itself (ReadFile into a guest buffer)
-// does not fault: such buffers must be inside committed regions.
-static uint64_t g_lo, g_hi;
-#define COMMIT_CHUNK 0x10000ull
-
-static bool lazy_commit(uint64_t a) {
-    if (a < g_lo || a >= g_hi) return false;
-    MEMORY_BASIC_INFORMATION mi;
-    if (!VirtualQuery((void *)(uintptr_t)a, &mi, sizeof mi) || mi.State != MEM_RESERVE) return false;
-    uint64_t base = a & ~(COMMIT_CHUNK - 1);
-    return VirtualAlloc((void *)(uintptr_t)base, COMMIT_CHUNK, MEM_COMMIT, PAGE_READWRITE) != NULL;
-}
-
-static bool g_report_crashes;
-
-static LONG CALLBACK vectored_handler(EXCEPTION_POINTERS *ep) {
-    EXCEPTION_RECORD *er = ep->ExceptionRecord;
-    if (er->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || er->NumberParameters < 2) return EXCEPTION_CONTINUE_SEARCH;
-    uint64_t fa = er->ExceptionInformation[1];
-    if (lazy_commit(fa)) return EXCEPTION_CONTINUE_EXECUTION;
-    if (g_report_crashes && rt_fault_watch(fa, ep->ContextRecord->Rip)) return EXCEPTION_CONTINUE_EXECUTION;
-    return EXCEPTION_CONTINUE_SEARCH;
-}
-
-// The window keeps write tracking (MEM_WRITE_WATCH: the Vulkan renderer's vertex / index cache re-copies only pages the
-// CPU wrote, runtime/nvn/vulkan/exec.c). Without it (refused): no tracking, the renderer reads guest memory in place.
-static bool g_write_watch;
-
-bool plat_reserve_guest(uint64_t lo, uint64_t hi) {
-    void *p = VirtualAlloc((void *)(uintptr_t)lo, hi - lo, MEM_RESERVE | MEM_WRITE_WATCH, PAGE_READWRITE);
-    if (p == (void *)(uintptr_t)lo) g_write_watch = true;
-    else p = VirtualAlloc((void *)(uintptr_t)lo, hi - lo, MEM_RESERVE, PAGE_READWRITE);
-    if (p != (void *)(uintptr_t)lo) return false;
-    g_lo = lo;
-    g_hi = hi;
-    AddVectoredExceptionHandler(1, vectored_handler);
-    return true;
-}
-
-int plat_written_pages(uint64_t addr, uint64_t size, uint64_t *pages, int max, uint64_t *page) {
-    if (!g_write_watch || addr < g_lo || addr + size > g_hi || max <= 0) return -1;
-    ULONG_PTR n = (ULONG_PTR)max;
-    DWORD gran = 4096;
-    if (GetWriteWatch(WRITE_WATCH_FLAG_RESET, (void *)(uintptr_t)addr, (SIZE_T)size, (PVOID *)pages, &n, &gran) != 0) return -1;
-    *page = gran;
-    if (n >= (ULONG_PTR)max) ResetWriteWatch((void *)(uintptr_t)addr, (SIZE_T)size);  // (more than fit: caller takes all)
-    return (int)n;
-}
-
-// Decommit everything: the range stays reserved, and pages come back zeroed when committed again (lazily).
-bool plat_reset_guest(uint64_t lo, uint64_t hi) {
-    return VirtualFree((void *)(uintptr_t)lo, hi - lo, MEM_DECOMMIT) != 0;
-}
-
-void plat_commit(uint64_t addr, uint64_t size) {
-    if (!size) return;
-    uint64_t a = addr & ~0xFFFull, e = (addr + size + 0xFFF) & ~0xFFFull;
-    if (!VirtualAlloc((void *)(uintptr_t)a, e - a, MEM_COMMIT, PAGE_READWRITE))
-        fprintf(stderr, "[plat] commit %llx+%llx failed (%lu)\n", (unsigned long long)addr,
-                (unsigned long long)size, GetLastError());
-}
-
-int plat_protect(uint64_t addr, uint64_t size, int prot) {
-    DWORD p = prot == PLAT_PROT_NONE ? PAGE_NOACCESS : prot == PLAT_PROT_READ ? PAGE_READONLY : PAGE_READWRITE, old;
-    if (addr >= g_lo && addr < g_hi) plat_commit(addr, size);
-    return VirtualProtect((void *)(uintptr_t)addr, size, p, &old) ? 0 : -1;
-}
+// The window's reservation, its commits and a code mod's shared pages and RW aliases are runtime/platform/windows_mem.c
+// (its own file: tests/win_alias_test.c compiles that on a Linux host). These are what is left of the window here.
+extern uint64_t g_lo, g_hi;   // the window's bounds (windows_mem.c)
+// The window's end and the heap's limit (rt.h): Extended memory changes them, once, before the game boots (here, not
+// in windows_mem.c: that file is compiled on its own for tests/win_alias_test.c, without rt.h).
+uint64_t g_guest_hi = GUEST_HI_DEFAULT, g_heap_max = HEAP_MAX_DEFAULT;
+extern bool g_report_crashes;  // the crash handler is installed (windows_mem.c's vectored handler asks)
 
 // ---- time
 static LARGE_INTEGER qpf;
@@ -122,6 +60,18 @@ void plat_thread_realtime(uint64_t period_ns) {
     (void)period_ns;
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
 }
+int plat_thread_boost_begin(void) {
+    int old = GetThreadPriority(GetCurrentThread());
+    if (old != THREAD_PRIORITY_ERROR_RETURN && old < THREAD_PRIORITY_TIME_CRITICAL)
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+    return old;
+}
+void plat_thread_guest_priority(bool high) {
+    SetThreadPriority(GetCurrentThread(), high ? THREAD_PRIORITY_ABOVE_NORMAL : THREAD_PRIORITY_NORMAL);
+}
+void plat_thread_boost_end(int old) {
+    if (old != THREAD_PRIORITY_ERROR_RETURN && old < THREAD_PRIORITY_TIME_CRITICAL) SetThreadPriority(GetCurrentThread(), old);
+}
 
 // ---- process
 // Release builds are GUI-subsystem executables (no console window): stdout / stderr go to SuperOdysseyRecomp.log next to the
@@ -130,19 +80,116 @@ void plat_thread_realtime(uint64_t period_ns) {
 static char g_log_path[MAX_PATH];
 const char *plat_log_path(void) { return g_log_path; }
 
+// Started by a launcher (RecompLauncher), stderr is the launcher's pipe. Before 2026-11-20 nothing was written to the
+// file then: crash reports had no log and no reason, no message box came up, and the launcher attached the shader
+// preparation's log instead (#115). Now the log goes to the file as without a console, and a thread passes what is
+// written on to the launcher's pipe (log_forward). The file is written first, so a crash report reads every line.
+// ODYSSEY_LOG_PIPE_ONLY=1 restores the old way (the pipe only).
+static HANDLE g_forward_to = INVALID_HANDLE_VALUE, g_forward_from = INVALID_HANDLE_VALUE;
+static CRITICAL_SECTION g_forward_lock;
+
+static void log_forward_now(void) {  // (what the file got since the last call, to the launcher's pipe)
+    if (g_forward_from == INVALID_HANDLE_VALUE) return;
+    EnterCriticalSection(&g_forward_lock);
+    static char buf[16384];
+    DWORD got = 0, put = 0;
+    while (g_forward_to != INVALID_HANDLE_VALUE && ReadFile(g_forward_from, buf, sizeof buf, &got, NULL) && got) {
+        if (!WriteFile(g_forward_to, buf, got, &put, NULL)) {  // (the launcher stopped reading: the file goes on alone)
+            CloseHandle(g_forward_to);
+            g_forward_to = INVALID_HANDLE_VALUE;
+        }
+    }
+    LeaveCriticalSection(&g_forward_lock);
+}
+
+static unsigned __stdcall log_forward(void *arg) {
+    (void)arg;
+    for (;;) {
+        log_forward_now();
+        if (g_forward_to == INVALID_HANDLE_VALUE) return 0;
+        Sleep(50);
+    }
+}
+
+static void log_forward_at_exit(void) { log_forward_now(); }
+
+static int g_parent_stdout = -1;  // (the stdout this process was given, before it went into the log)
+
+void plat_parent_line(const char *line) {
+    if (g_parent_stdout < 0) {  // (stdout as given: a console, or not moved)
+        printf("%s\n", line);
+        fflush(stdout);
+        return;
+    }
+    fprintf(stderr, "%s\n", line);  // (the log)
+    char buf[1100];
+    int n = snprintf(buf, sizeof buf, "%s\n", line);
+    if (n > (int)sizeof buf - 1) n = (int)sizeof buf - 1;
+    if (n > 0 && _write(g_parent_stdout, buf, (unsigned)n) < 0) {}
+}
+
 static void log_to_file_without_console(void) {
-    if (GetStdHandle(STD_ERROR_HANDLE) && GetStdHandle(STD_ERROR_HANDLE) != INVALID_HANDLE_VALUE) return;  // console / pipe
+    HANDLE err = GetStdHandle(STD_ERROR_HANDLE);
+    bool piped = false;
+    if (err && err != INVALID_HANDLE_VALUE) {
+        // A console, or a file a parent gave us (the shader preparation's log): as it is. A pipe: file + forwarding,
+        // unless this is a process started again by one that forwards already (ODYSSEY_LOG_APPEND: it appends to the
+        // file the first one passes on).
+        // RecompLauncher's Play gives the game a file of its own (its game-output log), not a pipe: the same then, or
+        // the game's own log - what its crash report attaches - stayed as the last run without the launcher left it
+        // (seen 2026-11-21, launcher 0.90: SuperOdysseyRecomp.log untouched by a whole played session).
+        DWORD type = GetFileType(err);
+        bool launcher_file = type == FILE_TYPE_DISK && getenv("RECOMPLAUNCHER") && !getenv("ODYSSEY_LOG_APPEND");
+        if ((type != FILE_TYPE_PIPE && !launcher_file) || getenv("ODYSSEY_LOG_PIPE_ONLY")) return;
+        if (!getenv("ODYSSEY_LOG_APPEND") &&
+            !DuplicateHandle(GetCurrentProcess(), err, GetCurrentProcess(), &g_forward_to, 0, FALSE, DUPLICATE_SAME_ACCESS))
+            return;
+        piped = true;
+    }
     char exe[MAX_PATH];
     DWORD n = GetModuleFileNameA(NULL, exe, sizeof exe);
     if (!n || n >= sizeof exe) return;
     char *slash = strrchr(exe, '\\');
     if (slash) slash[1] = 0;
-    snprintf(g_log_path, sizeof g_log_path, "%sSuperOdysseyRecomp.log", exe);
+    snprintf(g_log_path, sizeof g_log_path, "%s%s.log", exe, plat_log_name());
     bool append = getenv("ODYSSEY_LOG_APPEND") != NULL;
+    if (piped) {  // (a failed freopen closes stderr: with a pipe there is something to lose, so try the file first)
+        FILE *probe = fopen(g_log_path, "ab");
+        if (!probe) {
+            g_log_path[0] = 0;
+            if (g_forward_to != INVALID_HANDLE_VALUE) CloseHandle(g_forward_to), g_forward_to = INVALID_HANDLE_VALUE;
+            return;
+        }
+        fclose(probe);
+    }
+    if (!append) {  // (the last session's log kept: a player who restarts after a freeze still has the log of the freeze)
+        char prev[MAX_PATH + 16];
+        snprintf(prev, sizeof prev, "%s%s.previous.log", exe, plat_log_name());
+        MoveFileExA(g_log_path, prev, MOVEFILE_REPLACE_EXISTING);
+    }
     if (!freopen(g_log_path, append ? "ab" : "wb", stderr)) { g_log_path[0] = 0; return; }
     setvbuf(stderr, NULL, _IONBF, 0);
+    fflush(stdout);
+    g_parent_stdout = _dup(_fileno(stdout));  // (plat_parent_line: RecompLauncher reads the setup step's lines there)
+    if (g_parent_stdout >= 0) SetHandleInformation((HANDLE)_get_osfhandle(g_parent_stdout), HANDLE_FLAG_INHERIT, 0);
     _dup2(_fileno(stderr), _fileno(stdout));
     _putenv("ODYSSEY_LOG_APPEND=1");
+    if (g_forward_to != INVALID_HANDLE_VALUE) {
+        wchar_t wpath[MAX_PATH];
+        if (MultiByteToWideChar(CP_ACP, 0, g_log_path, -1, wpath, MAX_PATH))
+            g_forward_from = CreateFileW(wpath, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                                         OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (g_forward_from == INVALID_HANDLE_VALUE) {
+            CloseHandle(g_forward_to);
+            g_forward_to = INVALID_HANDLE_VALUE;
+            return;
+        }
+        InitializeCriticalSection(&g_forward_lock);
+        atexit(log_forward_at_exit);
+        HANDLE t = (HANDLE)_beginthreadex(NULL, 64 << 10, log_forward, NULL, 0, NULL);
+        if (t) CloseHandle(t);
+        fprintf(stderr, "[log] started with a piped output (a launcher): this file is written and passed on to it\n");
+    }
 }
 
 // The recompiled game code is compiled on this PC for the CPU it has (runtime/gamelib.c: AVX2 as built, or AVX /
@@ -156,6 +203,13 @@ static void require_cpu(void) {
 // after the write that did it: ODYSSEY_HEAPCHECK=1 validates the heap at these checks and stops at the first
 // that finds it broken (slow).
 void rt_fatal_trace(void) __attribute__((noreturn));  // runtime/dispatch.c
+uint64_t plat_process_cpu_ns(void) {
+    FILETIME c, e, k, u;
+    if (!GetProcessTimes(GetCurrentProcess(), &c, &e, &k, &u)) return 0;
+    uint64_t kt = ((uint64_t)k.dwHighDateTime << 32) | k.dwLowDateTime, ut = ((uint64_t)u.dwHighDateTime << 32) | u.dwLowDateTime;
+    return (kt + ut) * 100;
+}
+
 uint64_t plat_private_bytes(void) {
     PROCESS_MEMORY_COUNTERS_EX m = {.cb = sizeof m};
     return K32GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS *)&m, sizeof m) ? m.PrivateUsage : 0;
@@ -304,6 +358,7 @@ void plat_heap_check(const char *where) {
 void plat_fatal_notice(void) {
     if (!g_log_path[0]) return;
     fflush(stderr);
+    log_forward_now();  // (a launcher gets the fatal lines before the box waits)
     static char text[2600];  // (the reason, what to try and the error line: runtime/diagnostics.c)
     diagnostics_fatal_text(text, sizeof text);
     size_t l = strlen(text);
@@ -419,22 +474,106 @@ void plat_exec(char *const argv[]) {
     }
     if (!ok) return;
     CloseHandle(pi.hThread);
+    // (this process only waits from here on: its memory given back to Windows - #206, the waiting process showed 3.2 GB
+    // in Task Manager beside the game; what it touches again comes back from the page file)
+    SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
     WaitForSingleObject(pi.hProcess, INFINITE);
     DWORD code = 0;
     GetExitCodeProcess(pi.hProcess, &code);
+    log_forward_now();  // (the new process appended to our log; ExitProcess skips atexit)
     ExitProcess(code);
 }
 
 // ---- diagnostics
-// DLL frames are named module+offset; frames in our own executable are left to the caller, which maps
-// them to guest functions (runtime/dispatch.c) - mingw builds carry DWARF, not PDB symbols.
+// Our own executable's functions by name. Release builds lose only their debug information (Makefile dist:
+// --strip-debug), so the exe's COFF symbol table still names every function, statics too; up to 1.2.3 crash reports
+// gave only "SuperOdysseyRecomp+c2a48" and each had to be looked up by hand in that release's exe (tools/symbolize.py).
+// The file is mapped on first use - no heap, as this runs in the crash handler.
+static volatile LONG exe_sym_state;  // 0 not tried, 1 opening, 2 mapped, 3 not available
+static const uint8_t *exe_sym_file;
+static uint64_t exe_sym_size;
+
+static void exe_sym_ensure(void) {
+    if (InterlockedCompareExchange(&exe_sym_state, 1, 0) == 0) {
+        LONG st = 3;
+        WCHAR path[MAX_PATH];
+        DWORD pl = GetModuleFileNameW(NULL, path, MAX_PATH);
+        HANDLE f = pl && pl < MAX_PATH ? CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL,
+                                                     OPEN_EXISTING, 0, NULL)
+                                       : INVALID_HANDLE_VALUE;
+        if (f != INVALID_HANDLE_VALUE) {
+            LARGE_INTEGER sz;
+            HANDLE fm = GetFileSizeEx(f, &sz) && sz.QuadPart > 0 ? CreateFileMappingW(f, NULL, PAGE_READONLY, 0, 0, NULL) : NULL;
+            if (fm) {
+                exe_sym_file = MapViewOfFile(fm, FILE_MAP_READ, 0, 0, 0);
+                exe_sym_size = (uint64_t)sz.QuadPart;
+                if (exe_sym_file) st = 2;
+                CloseHandle(fm);
+            }
+            CloseHandle(f);
+        }
+        InterlockedExchange(&exe_sym_state, st);
+    }
+}
+
+static const char *exe_function(uint64_t rva, uint64_t *offset, char *out, size_t outsz) {
+    exe_sym_ensure();
+    if (InterlockedCompareExchange(&exe_sym_state, 0, 0) != 2 || exe_sym_size < 0x40) return NULL;
+    const uint8_t *file = exe_sym_file;
+    uint64_t size = exe_sym_size;
+#define RD16(o) (*(const uint16_t *)(file + (o)))
+#define RD32(o) (*(const uint32_t *)(file + (o)))
+    uint64_t pe = RD32(0x3c);
+    if (pe > size || size - pe < 24 || memcmp(file + pe, "PE\0\0", 4)) return NULL;
+    uint64_t nsect = RD16(pe + 6), optsize = RD16(pe + 20), symptr = RD32(pe + 12), nsyms = RD32(pe + 16);
+    uint64_t sect = pe + 24 + optsize;
+    if (!symptr || !nsyms || symptr > size || nsyms > (size - symptr) / 18) return NULL;
+    uint64_t strtab = symptr + 18 * nsyms;
+    if (sect > size || nsect > (size - sect) / 40) return NULL;
+    uint64_t best = 0, best_at = 0;
+    for (uint64_t i = 0, step; i < nsyms; i += step) {
+        uint64_t o = symptr + 18 * i;
+        step = 1 + (uint64_t)file[o + 17];  // (aux records follow)
+        int16_t sec = (int16_t)RD16(o + 12);
+        uint8_t cls = file[o + 16];
+        if (sec <= 0 || (uint64_t)sec > nsect || (cls != 2 && cls != 3 && cls != 6)) continue;  // (extern, static, label)
+        uint64_t h = sect + 40 * (uint64_t)(sec - 1);
+        if (!(RD32(h + 36) & IMAGE_SCN_MEM_EXECUTE)) continue;
+        uint64_t at = (uint64_t)RD32(h + 12) + RD32(o + 8);
+        if (at > rva || (best && at <= best_at)) continue;
+        const char *nm = (const char *)file + o;  // (short name in place, else an offset into the string table)
+        if (!RD32(o)) {
+            uint64_t soff = RD32(o + 4);
+            if (soff < 4 || soff >= size - strtab) continue;  // COFF string table starts after 4-byte length field
+            nm = (const char *)file + strtab + soff;
+        }
+        if (nm[0] == '.' || !nm[0]) continue;  // (section names, local labels)
+        best = o + 1;
+        best_at = at;
+    }
+    if (!best) return NULL;
+    uint64_t o = best - 1;
+    if (RD32(o)) snprintf(out, outsz, "%.8s", (const char *)file + o);
+    else {
+        uint64_t soff = RD32(o + 4);
+        const char *nm = (const char *)file + strtab + soff;  // (bounded by the file's end)
+        snprintf(out, outsz, "%.*s", (int)strnlen(nm, size - (strtab + soff)), nm);
+    }
+#undef RD16
+#undef RD32
+    if (offset) *offset = rva - best_at;
+    return out;
+}
+
+// DLL frames are named module+offset; frames in our own executable by the exe's symbol table (exe_function) - mingw
+// builds carry DWARF, not PDB symbols, so Windows' own lookup can't name them.
 const char *plat_symbol(uint64_t pc, uint64_t *offset) {
     static __thread char name[MAX_PATH];
     HMODULE m;
     if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                             (LPCSTR)(uintptr_t)pc, &m))
         return NULL;
-    if (m == GetModuleHandleA(NULL)) return NULL;
+    if (m == GetModuleHandleA(NULL)) return exe_function(pc - (uint64_t)(uintptr_t)m, offset, name, sizeof name);
     char path[MAX_PATH];
     if (!GetModuleFileNameA(m, path, sizeof path)) return NULL;
     const char *b = strrchr(path, '\\');
@@ -453,7 +592,13 @@ void plat_print_backtrace(void) {
         uint64_t pc = (uint64_t)(uintptr_t)bt[i], off = 0;
         const char *s = rt_host_fn_name(pc, &off);  // (game functions first: the OS can only name odyssey_game.dll as a whole)
         if (!s) s = plat_symbol(pc, &off);
-        if (s) fprintf(stderr, "  #%-2d %016llx %s+%llx\n", i, (unsigned long long)pc, s, (unsigned long long)off);
+        HMODULE m = NULL;
+        bool ours = GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                       (LPCSTR)(uintptr_t)pc, &m) && (uint64_t)(uintptr_t)m == exe;
+        if (s && ours)  // (the exe offset too: tools/symbolize.py, and a check of the name against that release's exe)
+            fprintf(stderr, "  #%-2d %016llx %s+%llx (SuperOdysseyRecomp+%llx)\n", i, (unsigned long long)pc, s,
+                    (unsigned long long)off, (unsigned long long)(pc - exe));
+        else if (s) fprintf(stderr, "  #%-2d %016llx %s+%llx\n", i, (unsigned long long)pc, s, (unsigned long long)off);
         else fprintf(stderr, "  #%-2d %016llx SuperOdysseyRecomp+%llx\n", i, (unsigned long long)pc,
                      (unsigned long long)(pc - exe));
     }
@@ -490,6 +635,7 @@ void plat_crash_handler_install(void) {
     SetThreadStackGuarantee(&guarantee);
     if (g_report_crashes) return;
     g_report_crashes = true;
+    exe_sym_ensure();  // pre-map PE symbol table before any crash so the exception handler touches no Win32 file APIs
     SetUnhandledExceptionFilter(unhandled_filter);
     signal(SIGABRT, abort_handler);
     _set_invalid_parameter_handler(invalid_parameter);
@@ -622,7 +768,7 @@ static PlatProc spawn_child(const char *const argv[], const char *log_path, bool
 
 void plat_proc_kill(PlatProc p) {  // (what it started ends with this process: the job above)
     TerminateProcess((HANDLE)p, 255);
-    WaitForSingleObject((HANDLE)p, INFINITE);
+    WaitForSingleObject((HANDLE)p, 5000);  // (bounded: a handle that is no longer a process must not hold up the exit, #255)
     CloseHandle((HANDLE)p);
 }
 

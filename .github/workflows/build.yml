@@ -35,6 +35,10 @@ jobs:
           python tools/automation/check_release_identity.py
           git archive --format=zip --prefix=PowerfulMoon/ -o "$RUNNER_TEMP/powerfulmoon-source.zip" HEAD
           python tools/automation/audit_packages.py --seed-reference data/pipeline-seed.bin.zst --source-archive "$RUNNER_TEMP/powerfulmoon-source.zip"
+      - name: Verify motion gate and gesture filter unit tests
+        run: |
+          cc -O2 -Wall -Wextra tools/test_motion_gate.c -lm -o "$RUNNER_TEMP/test_motion_gate"
+          "$RUNNER_TEMP/test_motion_gate"
 
   windows:
     runs-on: windows-2022
@@ -62,6 +66,11 @@ jobs:
             mingw-w64-ucrt-x86_64-sdl3 mingw-w64-ucrt-x86_64-vulkan-devel mingw-w64-ucrt-x86_64-vulkan-memory-allocator
             mingw-w64-ucrt-x86_64-shaderc mingw-w64-ucrt-x86_64-spirv-tools mingw-w64-ucrt-x86_64-pkgconf
             mingw-w64-ucrt-x86_64-nasm mingw-w64-ucrt-x86_64-curl mingw-w64-ucrt-x86_64-zstd
+      - name: C compiler comes up in C mode (make -s print-cc)
+        run: |
+          mkdir -p build
+          printf 'int main(void) { return 0; }\n' > build/cc-mode-probe.c
+          $(make -s print-cc) -std=c11 -c build/cc-mode-probe.c -o build/cc-mode-probe.o
       - name: Cache the LGPL FFmpeg build
         uses: actions/cache@v4
         with:
@@ -75,6 +84,21 @@ jobs:
         run: tools/fetch_zig.sh
       - name: Upscaler runtimes (tools/fetch_upscalers.sh)
         run: tools/fetch_upscalers.sh
+      - name: Native Windows runtime and fork feature tests
+        run: |
+          make test-win-native test-nsz test-temporal-scale
+          $(make -s print-cc) -O2 -Wall -Wextra tools/test_motion_gate.c -lm -o build/test_motion_gate.exe
+          build/test_motion_gate.exe
+      - name: SMOO-Plus download and installer (make test-smoo-install, WinHTTP and tar.exe)
+        env:
+          ODYSSEY_TEST_NETWORK: '1'
+        run: |
+          ZIP="$(cygpath -m "$RUNNER_TEMP")/SMOO-Plus-SR-1.0.0-recomp.zip"
+          curl -fsSL --proto '=https' --proto-redir '=https' -o "$ZIP" \
+            "https://github.com/mitch030504/SMOO-Plus/releases/download/sr-1.0.0-recomp.1/SMOO-Plus-SR-1.0.0-recomp.zip"
+          SHA=$(sed -n 's/.*CODEMOD_SMOO_ZIP_SHA256 "\([0-9a-f]*\)".*/\1/p' runtime/codemod.h)
+          echo "$SHA  $ZIP" | sha256sum -c -
+          make test-smoo-install SMOO_ZIP="$ZIP"
       - name: Package (make dist)
         run: make -j4 dist
       - name: Audit Windows ZIP
@@ -101,9 +125,30 @@ jobs:
     timeout-minutes: 150
     steps:
       - uses: actions/checkout@v4
-      # (Ubuntu 22.04 containers, podman: tools/linux/appimage.sh; the same steps as on the Steam Deck)
+      - name: Cache the AppImage downloads
+        uses: actions/cache@v4
+        with:
+          path: build/linux/src
+          key: linux-src-${{ hashFiles('tools/linux/build_deps.sh', 'tools/linux/package.sh') }}
+      - name: Build container tag
+        id: container-image
+        run: echo "tag=localhost/superodysseyrecomp-build:amd64-$(sha256sum tools/linux/Containerfile | cut -c1-12)" >> "$GITHUB_OUTPUT"
+      - name: Cache the build container image
+        id: container-cache
+        uses: actions/cache@v4
+        with:
+          path: build/linux/image-amd64.tar
+          key: linux-image-amd64-${{ hashFiles('tools/linux/Containerfile') }}
+      - name: Load the build container image
+        if: steps.container-cache.outputs.cache-hit == 'true'
+        run: podman load -i build/linux/image-amd64.tar && rm -f build/linux/image-amd64.tar
       - name: AppImage (tools/linux/appimage.sh)
         run: tools/linux/appimage.sh x86_64
+      - name: Save the build container image
+        if: steps.container-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p build/linux
+          podman save -o build/linux/image-amd64.tar "${{ steps.container-image.outputs.tag }}"
       - name: Audit final AppImage
         run: |
           shopt -s nullglob
@@ -116,6 +161,51 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: linux-appimage
+          path: build/dist/*.AppImage
+          if-no-files-found: error
+          retention-days: 30
+
+  linux-arm64:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+      - name: Cache the AppImage downloads
+        uses: actions/cache@v4
+        with:
+          path: build/linux/src
+          key: linux-arm64-src-${{ hashFiles('tools/linux/build_deps.sh', 'tools/linux/package.sh') }}
+      - name: Build container tag
+        id: container-image
+        run: echo "tag=localhost/superodysseyrecomp-build:arm64-$(sha256sum tools/linux/Containerfile | cut -c1-12)" >> "$GITHUB_OUTPUT"
+      - name: Cache the build container image
+        id: container-cache
+        uses: actions/cache@v4
+        with:
+          path: build/linux/image-arm64.tar
+          key: linux-image-arm64-${{ hashFiles('tools/linux/Containerfile') }}
+      - name: Load the build container image
+        if: steps.container-cache.outputs.cache-hit == 'true'
+        run: podman load -i build/linux/image-arm64.tar && rm -f build/linux/image-arm64.tar
+      - name: AppImage (tools/linux/appimage.sh aarch64)
+        run: tools/linux/appimage.sh aarch64
+      - name: Save the build container image
+        if: steps.container-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p build/linux
+          podman save -o build/linux/image-arm64.tar "${{ steps.container-image.outputs.tag }}"
+      - name: Audit final ARM64 AppImage
+        run: |
+          shopt -s nullglob
+          packages=(build/dist/*.AppImage)
+          test "${#packages[@]}" -eq 1
+          image="$PWD/${packages[0]}"
+          chmod +x "$image"
+          (cd "$RUNNER_TEMP" && "$image" --appimage-extract >/dev/null)
+          python3 tools/automation/audit_packages.py --seed-reference data/pipeline-seed.bin.zst --appimage-root "$RUNNER_TEMP/squashfs-root"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-arm64-appimage
           path: build/dist/*.AppImage
           if-no-files-found: error
           retention-days: 30

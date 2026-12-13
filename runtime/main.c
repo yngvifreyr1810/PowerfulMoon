@@ -4,10 +4,13 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "codemod.h"
 #include "gamelib.h"
+#include "gamelib_codemod.h"
 #include "diagnostics.h"
 #include "paths.h"
 #include "settings.h"
+#include "smoo_install.h"
 #include "hle.h"
 #include "kernel.h"
 #include "rt.h"
@@ -16,6 +19,17 @@
 #include "updater.h"
 
 const char *g_romfs_dir;
+
+#ifndef __APPLE__
+static void ui_exit_if_open(void) {
+    extern SDL_Window *ui_window(void);
+    extern void vk_exit_now(void);
+    SDL_Window *w = ui_window();
+    if (w) { SDL_HideWindow(w); vk_exit_now(); }
+}
+#else
+static void ui_exit_if_open(void) {}
+#endif
 
 // rtld normally passes these to nn::init::Start: run every module's init/fini arrays.
 static void run_array(Cpu *c, uint64_t arr, uint64_t size) {
@@ -35,22 +49,48 @@ static void module_init(Cpu *c, Module *m) {
     else run_array(c, m->init_array, m->init_array_sz);
 }
 
-// subsdk0 (Odyssey's multimedia library) goes with the game: its constructors may allocate, and main depends on it.
+// The modules' init, in rtld's order: main, subsdk0, subsdk4 (a code mod), sdk (the monitor's rtld builds g_AutoLoad as it
+// starts them and main is index 1: codemod.h's place for the mod, between subsdk0 and sdk). Here, in the two rtld calls
+// nn::init::Start makes (its x2 and x3):
+// - x2, right after nnosInitialize: sdk. The system libraries' constructors run first: the game's code and a code mod's
+//   call the SDK's services, whose objects are those constructors' (a service handle is what they make).
+// - x3, after nninitStartup: subsdk0 (Odyssey's multimedia library) and subsdk4 after it, then main: their constructors
+//   may allocate and main depends on them.
+// A code mod's DT_INIT is LibHakkun's __module_entry__ (the mod is linked with -Wl,-init=__module_entry__, with
+// HAKKUN_STANDALONE off). It is not an rtld: it builds its own view of the module list (initModuleList), loads the symbols
+// it needs from the sail database, runs its constructors (callInitializers) and calls hkMain, which installs its hooks
+// into the game's code. It does not start or relocate the other modules, and it calls neither nninitStartup nor nnMain:
+// this runtime does, in this order (subsdk0, subsdk4, main), so main's constructors and nninitStartup run on the code as
+// the mod hooked it.
 static void rtld_init_sdk(Cpu *c) { module_init(c, loader_module("sdk")); }
 static void rtld_init_main(Cpu *c) {
     Module *sub = loader_module("subsdk0");
     if (sub) module_init(c, sub);
+    Module *mod = loader_module("subsdk4");
+    if (mod) {
+        // rtld's list and the modules' RW aliases, as rtld builds them before it starts a module: LibHakkun's
+        // initModuleList (the mod's first line) needs them (runtime/rtld.c). Without them the mod's init would abort
+        // (HK_ABORT_UNLESS): the game runs without it.
+        char why[400];
+        if (!rtld_build(why, sizeof why)) {
+            LOG("[codemod] %s doesn't run this boot: %s", codemod_state()->mod ? codemod_state()->mod->name : "the code mod",
+                why);
+            mod = NULL;
+        }
+    }
+    if (mod) module_init(c, mod);
     module_init(c, loader_module("main"));
 }
 
 // Claim the guest address range before anything else can map there. The host allocator places
 // regions at random addresses in the same window; on a collision, re-exec for a fresh layout.
+// (macOS also reserves the code mod's rtld slot below the window there, at a free place of its own: rt.h RTLD_BASE.)
 __attribute__((constructor(101))) static void reserve_guest_space(void) {
-    if (plat_reserve_guest(GUEST_LO, GUEST_HI)) return;
+    if (plat_reserve_guest_space(GUEST_RESERVE_LO, GUEST_HI)) return;
     const char *tries = getenv("ODYSSEY_REEXEC");
     int n = tries ? atoi(tries) : 0;
     if (n >= 20) {
-        fprintf(stderr, "FATAL: guest address range %llx-%llx is not free\n", GUEST_LO, GUEST_HI);
+        fprintf(stderr, "FATAL: guest address range %llx-%llx is not free\n", GUEST_RESERVE_LO, GUEST_HI);
         exit(1);
     }
     char buf[16];
@@ -64,9 +104,9 @@ __attribute__((constructor(101))) static void reserve_guest_space(void) {
 // ------------------------------------------------------------------ boot / in-place reboot
 // Restarting the game (menu) reboots it inside this process: the window, GPU device, settings and shader caches stay.
 // rt_request_reboot (menu, any thread) makes ui_run return on the main thread, which then: stops every guest thread
-// (kernel_stop_threads: each unwinds at its next svc / HLE call / wait), resets the renderer (textures, address-keyed
-// caches) and all per-boot host state (RT_ON_RESET hooks: services, HLE features, audio), empties the kernel, wipes
-// guest memory, and boots again.
+// (kernel_stop_threads: each unwinds at its next svc / HLE call / wait), stops the host threads that read guest memory
+// (quiesce_host_threads, below), resets the renderer (textures, address-keyed caches) and all per-boot host state
+// (RT_ON_RESET hooks: services, HLE features, audio), empties the kernel, wipes guest memory, and boots again.
 static _Atomic int g_reboot;
 void rt_request_reboot(int kind) {
     LOG("[reboot] requested\n");
@@ -101,6 +141,34 @@ void backend_reset(void);             // renderer: GPU idle, game textures and a
 void backend_guest_memory_reset(void);  // renderer: guest memory was replaced (re-wrap the heap)
 void backend_clear_window(void);      // a black frame while the game is down
 
+// Host threads that read guest memory, stopped before the renderer lets go of it (backend_reset: on Linux the Vulkan
+// backend unmaps the placed guest heap at HEAP_BASE, exec.c vk_exec_reset). Their RT_ON_RESET hooks run after
+// backend_reset, so they only free what is left there.
+void audio_stop_threads(void);        // services/audio.c: the mixer (reads ADSR/ADPCM wave data) and the audout thread
+void rq_drain(void);                  // nvn/rqueue.c: the queued lists, fences and presents (they read guest memory)
+#ifndef __APPLE__
+void interp_quiesce(void);            // nvn/vulkan/device.c: a frame's matching / replay, queued or running
+void vk_shader_jobs_quiesce(void);    // nvn/vulkan/exec.c: shader jobs (they read the shader code)
+#endif
+// (macOS has none of those: the Metal backend has no render thread (rqueue.c rq_enabled), no interpolation thread and no
+// background shader jobs - it translates, compiles and submits on the game thread - and its backend_reset waits for the
+// GPU and drops the guest heap's wrapper itself, metal.m. The audio threads and the render queue above apply to every OS.)
+
+// Reboot, step 1.5: every host thread that may read the game's memory stops before the backend drops it. The audio
+// mixer did not, and read wave data in the unmapped heap during a restart (renderer_tick -> adpcm_next, signal 11).
+// Nothing hands them new work once the guest threads have stopped: what is queued is drained or dropped, and only a
+// job already running is waited out.
+static void quiesce_host_threads(void) {
+    uint64_t t0 = plat_now_ns();
+    audio_stop_threads();
+    rq_drain();
+#ifndef __APPLE__
+    interp_quiesce();          // (a frame the drained queue handed over: its replay reads guest buffers)
+    vk_shader_jobs_quiesce();  // (last: a replay's or a list's draws may still have queued a job)
+#endif
+    LOG("[reboot] host threads quiesced in %llums\n", (unsigned long long)((plat_now_ns() - t0) / 1000000));
+}
+
 static void reboot_idle(void) {  // (main thread, while guest threads stop) keep the window alive
     SDL_Event e;
     while (SDL_PollEvent(&e))
@@ -110,6 +178,7 @@ static void reboot_idle(void) {  // (main thread, while guest threads stop) keep
 static void teardown(void) {
     uint64_t t0 = plat_now_ns();
     kernel_stop_threads(reboot_idle);
+    quiesce_host_threads();
     backend_clear_window();
     backend_reset();
     const ResetFn *start = __start_resets, *stop = __stop_resets;
@@ -118,11 +187,22 @@ static void teardown(void) {
     for (const ResetFn *p = start; p < stop; p++)
         if (*p) { (*p)(); n++; }
     kernel_reset();
+    // macOS: the code mod's rtld slot below the window keeps its reservation (the next boot's loader shares its image
+    // there again); the window's own pages come back zero.
     if (!plat_reset_guest(GUEST_LO, GUEST_HI)) FATAL("cannot reset guest memory\n");
     backend_guest_memory_reset();
     g_nmodules = 0;
     g_reboot = RT_REBOOT_NONE;
     LOG("[reboot] game torn down in %llums (%d reset hooks)\n", (unsigned long long)((plat_now_ns() - t0) / 1000000), n);
+}
+
+// A code mod (runtime/codemod.h) is on, and the loaded library is the plain game code: the game runs without the mod
+// (boot, above). loader_load (which scans again) reads this: no mod, no subsdk4, and a vanilla run. dispatch_init then
+// finds the vanilla library's modules and no subsdk4, which is what is loaded - as with no code mod at all.
+void codemod_off(void) {
+    CodeModState *s = codemod_state_writable();
+    snprintf(s->why, sizeof s->why, "%s", "the game code loaded is the one without its hooks");
+    s->mod = NULL;  // (its path, hash and base stay: only what runs is none)
 }
 
 static void boot(const char *root) {
@@ -133,8 +213,37 @@ static void boot(const char *root) {
     if (!g_romfs_dir) g_romfs_dir = strdup(romfs);
 
     char why[512];
+    codemod_scan();  // (which code mod runs this start: which library to load, and subsdk4)
+    // Settings > Online's SMOO-Plus: Online multiplayer on, no copy installed and no copy of the player's own in mods/
+    // that runs - this start fetches the app's copy in the background (runtime/smoo_install.c smoo_install_boot; the
+    // next start's scan finds it). After codemod_scan: it is what loaded the settings and scanned the mods, and the
+    // download must not delay the game. The configure and setup-only starts return before boot() (main, above).
+    smoo_install_boot();
     if (!gamelib_load(root, why, sizeof why)) FATAL("%s\n", why);
-    loader_load(exefs);
+    // A code mod on, and the plain game code loaded (no library built with it): the game runs without the mod. Its
+    // library (odyssey_game-<its hash>.<ext>, runtime/codemod.h) is a developer build - `make codemod` (README) - not
+    // something the game builds for the player yet. Without it there is no subsdk4 either: the mod's hooks aren't in
+    // the game code this run.
+#ifdef _WIN32
+    // (Windows maps the aliases only with the window in placeholder mode: platform/windows_mem.c; an older Windows
+    // without VirtualAlloc2 / MapViewOfFile3 got the plain window, and the mod can't run)
+    {
+        extern bool win_guest_placeholders(void);  // runtime/platform/windows_mem.c
+        if (codemod_state()->mod && !win_guest_placeholders()) {
+            LOG("[codemod] %s: this Windows can't map a page twice (VirtualAlloc2 / MapViewOfFile3 need Windows 10 "
+                "1803): running without the mod\n", codemod_state()->mod->name);
+            codemod_off();
+        }
+    }
+#endif
+    if (!gamelib_is_modded() && codemod_state()->mod) {
+        LOG("[codemod] %s's game code isn't built (dev: make codemod CODEMOD=<path> SITES=<manifest>): "
+            "running without the mod\n", codemod_state()->mod->name);
+        codemod_off();
+    }
+    loader_load(exefs);  // (subsdk4 after its base was checked: a mod that can't run is left out, with why in the log)
+    // A code mod's text as loaded, for its trampolines' backups (runtime/dispatch.c: rt_tramp_init). Nothing without one.
+    if (loader_module("subsdk4")) rt_tramp_init();
     { extern void settings_load(void); settings_load(); }
     kernel_init();
     dispatch_init();
@@ -209,8 +318,28 @@ static int test_crash(void *arg) {
 }
 
 int main(int argc, char **argv) {
+    // --configure: the configuration program (Super Odyssey Configuration.exe starts the game's program so) - the
+    // settings page alone, no game; set before plat_init, which names the log after it (platform.h plat_log_name)
+    for (int i = 1; i < argc; i++)
+        if (!strcmp(argv[i], "--configure")) {
+#ifdef _WIN32
+            _putenv_s("ODYSSEY_CONFIGURE", "1");
+#else
+            setenv("ODYSSEY_CONFIGURE", "1", 1);
+#endif
+        }
     plat_init();
     diagnostics_init();
+    {   // how it was started, when not plainly: arguments, and the switches that change the start (a launcher may pass
+        // them; a Recomp Launcher player's log, 2026-11-20, skipped the start page and setup without saying why)
+        char line[512] = "";
+        for (int i = 1; i < argc && strlen(line) < sizeof line - 64; i++) snprintf(line + strlen(line), sizeof line - strlen(line), " %s", argv[i]);
+        static const char *const vars[] = {"ODYSSEY_NO_CONFIG", "ODYSSEY_CONFIG", "ODYSSEY_PREPARE", "ODYSSEY_PRECOMPILE",
+                                           "ODYSSEY_DATA_ROOT", "ODYSSEY_SETTINGS", "ODYSSEY_HIDDEN"};
+        for (size_t i = 0; i < sizeof vars / sizeof *vars && strlen(line) < sizeof line - 64; i++)
+            if (getenv(vars[i])) snprintf(line + strlen(line), sizeof line - strlen(line), " %s=%s", vars[i], getenv(vars[i]));
+        if (line[0]) LOG("[start]%s\n", line);
+    }
     if (getenv("ODYSSEY_MEM_TRACE")) SDL_DetachThread(SDL_CreateThread(mem_trace, "memtrace", NULL));
 #ifdef _WIN32
     setvbuf(stderr, NULL, _IONBF, 0);  // the Windows CRT treats _IOLBF as full buffering
@@ -228,19 +357,27 @@ int main(int argc, char **argv) {
     bool build_romfs = false;
     const char *prepare = NULL;
     const char *unpack_seed = NULL;  // --unpack-seed <out>: the shipped pipeline seed, unpacked there
+    bool launcher_prepare = false;   // --prepare [--game <folder>]: RecompLauncher's setup step (setup.mm setup_prepare_cli)
+    const char *launcher_game = NULL;
     static char arg_root[1024];
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--play")) {  // straight into the game, without the configuration page
 #ifdef _WIN32
             _putenv_s("ODYSSEY_NO_CONFIG", "1");
+            _putenv_s("ODYSSEY_PLAY", "1");  // (a due shader preparation still shows on the page: setup.mm config_run)
 #else
             setenv("ODYSSEY_NO_CONFIG", "1", 1);
+            setenv("ODYSSEY_PLAY", "1", 1);
 #endif
             continue;
         }
+        else if (!strcmp(argv[i], "--configure")) continue;  // (above)
         else if (!strcmp(argv[i], "--build-romfs")) build_romfs = true;
         else if (!strcmp(argv[i], "--unpack-seed") && i + 1 < argc) unpack_seed = argv[++i];  // (tools/release.sh)
         else if (!strcmp(argv[i], "--prepare-shaders") && i + 1 < argc) prepare = argv[++i];
+        else if (!strcmp(argv[i], "--prepare")) launcher_prepare = true;
+        else if (!strcmp(argv[i], "--game") && i + 1 < argc) launcher_game = argv[++i];
+        else if (!strncmp(argv[i], "--game=", 7)) launcher_game = argv[i] + 7;
         else if (!strcmp(argv[i], "--data-root") && i + 1 < argc) {  // (the game's own, for its shader preparation)
 #ifdef _WIN32
             _putenv_s("ODYSSEY_DATA_ROOT", argv[++i]);
@@ -252,6 +389,10 @@ int main(int argc, char **argv) {
         else if (argv[i][0] != '-') root = arg_root;
     }
     rt_paths_init();  // the data root becomes the working directory (runtime/paths.h)
+    if (launcher_prepare) {  // (no window, nothing else of the game: the game files and the game code, then exit)
+        extern int setup_prepare_cli(const char *game);
+        return setup_prepare_cli(launcher_game);
+    }
 #ifndef __APPLE__
     // --prepare-shaders <list>: the shader preparation's own process, started by the game (runtime/nvn/vulkan/exec.c)
 #ifndef __APPLE__
@@ -273,6 +414,12 @@ int main(int argc, char **argv) {
 #else
     (void)prepare;
 #endif
+    if (plat_configure_mode()) {  // (settings only: no setup, no update clean-up, no game - runtime/ui/setup.mm)
+        extern void configure_run(void);
+        configure_run();
+        ui_exit_if_open();
+        return 0;
+    }
     updater_startup();  // (after an update: the old process gone, its old files removed)
     if (build_romfs) {  // --build-romfs: <root>/romfs.bin from <root>/romfs, as the start screen's setup does
         char dir[1100], out[1100], why[256];
@@ -286,8 +433,8 @@ int main(int argc, char **argv) {
     // The game files: Super Mario Odyssey 1.0.0 (README). Not set up yet (first start), or no game code built for this
     // version of the app (an update): the setup page (runtime/ui/setup.mm) - the player's own files copied in, the game
     // code recompiled here. A source checkout has extracted/ and build/odyssey_game.* already.
-    if (!setup_ready(root) && !setup_run(root)) return 0;
-    if (!config_run()) return 0;  // (the configuration page: settings, then Play or Exit - runtime/ui/setup.mm)
+    if (!setup_ready(root) && !setup_run(root)) { ui_exit_if_open(); return 0; }
+    if (!config_run()) { ui_exit_if_open(); return 0; }  // (the configuration page: settings, then Play or Exit - runtime/ui/setup.mm)
     // (a source checkout: the RomFS image made from extracted/romfs first if it isn't there yet, as --build-romfs)
     {
         char dir[1100], out[1100], why[256];
@@ -319,6 +466,10 @@ int main(int argc, char **argv) {
         LOG("[audio] SDL audio init failed: %s\n", SDL_GetError());
     if (getenv("ODYSSEY_TEST_CRASH") && strcmp(getenv("ODYSSEY_TEST_CRASH"), "missing-file"))
         SDL_DetachThread(SDL_CreateThread(test_crash, "testcrash", (void *)getenv("ODYSSEY_TEST_CRASH")));
+    // Extended memory (#279, rt.h HEAP_MAX): the guest window grows before anything of the game is in it - after the
+    // configuration page, so turning it on there applies to this start. Kept for the whole process (reboots too).
+    { extern void settings_load(void); settings_load(); }
+    kernel_memory_layout_init(g_settings.extended_memory);
     for (;;) {
         boot(root);
         ui_run();  // window and input on the main thread; returns when a reboot is requested

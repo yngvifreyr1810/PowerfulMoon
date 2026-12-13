@@ -67,9 +67,30 @@ static void init(void) {
     int m = g_settings.menu_language;
     // (Auto: the game's text language - for the Brazilian translation, which replaces en-US, Brazilian Portuguese)
     const char *want = m > 0 && m < N_LANGUAGES ? g_language_codes[m] : g_settings.language == LANG_PT_BR ? "pt-BR" : settings_language();
-    if (want && strcmp(want, "en") && strncmp(want, "en-", 3) && load(want)) g_lang = want;
+    if (want && strcmp(want, "en") && strncmp(want, "en-", 3)) {
+        if (load(want)) g_lang = want;
+        else if (!strcmp(want, "es") && load("es-419")) g_lang = "es-419";
+    }
 }
 
+static void fmt_convs(const char *s, char *out, size_t n) {  // (the conversions of a printf format, e.g. "sdf")
+    size_t k = 0;
+    for (; *s; s++) {
+        if (*s != '%') continue;
+        if (*++s == '%') continue;
+        while (*s && !strchr("diouxXeEfFgGaAcsp", *s)) s++;
+        if (!*s) break;
+        if (k + 1 < n) out[k++] = *s;
+    }
+    out[k] = 0;
+}
+extern "C" const char *tr_fmt(const char *en) {
+    const char *t = tr(en);
+    if (t == en) return en;
+    char a[32], b[32];
+    fmt_convs(en, a, sizeof a), fmt_convs(t, b, sizeof b);
+    return strcmp(a, b) ? en : t;
+}
 extern "C" const char *tr(const char *en) {
     if (!en || !*en) return en;
     std::call_once(g_once, init);

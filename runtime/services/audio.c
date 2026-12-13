@@ -1,4 +1,5 @@
 // audren:u (audio renderer) and audout:u.
+#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -80,6 +81,7 @@ typedef struct {
     KEvent *event;
     uint32_t state;  // 0 started, 1 stopped
     pthread_mutex_t lock;
+    pthread_cond_t sync_cond;
     Voice *voice;
     ChanRes *chres;
     ChanState *chst;
@@ -92,11 +94,13 @@ typedef struct {
     FILE *wav;
     uint32_t wav_bytes;
     pthread_t thread;
-    volatile bool quit;  // reboot (audio_reset)
+    volatile bool quit;  // reboot (audio_stop_threads)
+    bool joined;         // (its thread was quit and joined: audio_stop_threads, then audio_reset frees)
     // The game's updates answered (RequestUpdate) and the frames it was signalled for (renderer_tick): the renderer
     // gives the game's audio thread its turn between two frames, as the DSP's fixed cadence does on the console
     _Atomic uint64_t updates;
     uint64_t signals;
+    uint64_t voice_starve;  // (render_frame -> renderer_tick: voice ran out of wave buffers mid-block)
 } Renderer;
 
 static float clampf(float v, float lo, float hi) { return v < lo ? lo : v > hi ? hi : v; }
@@ -179,7 +183,39 @@ static int decode_voice(Voice *v, int ch, ChanState *cs, int16_t *out, int need)
                     out[y + n] = pcm[s * v->chans + ch];
                 }
             } else if (v->fmt == 6 && coefs) {
-                for (; n < want; n++) out[y + n] = adpcm_next(data, wb->size, start + cs->offset + n, coefs, cs);
+                // Decode DSP ADPCM frame-by-frame (14 samples per 8-byte frame) instead of s/14 and s%14 per sample.
+                uint32_t s = start + (uint32_t)cs->offset;
+                uint32_t frame = s / 14, rem = s % 14;
+                int16_t h0 = cs->h0, h1 = cs->h1;
+                while (n < want) {
+                    uint64_t hdr = (uint64_t)frame * 8;
+                    if (hdr >= wb->size) {
+                        while (n < want) out[y + n++] = 0;
+                        break;
+                    }
+                    uint8_t ps = data[hdr];
+                    int shift = 2048 << (ps & 15);
+                    int ci = (ps >> 4) & 7;
+                    int c0 = coefs[ci * 2], c1 = coefs[ci * 2 + 1];
+                    uint32_t end_in_frame = 14;
+                    if (end_in_frame - rem > (uint32_t)(want - n)) end_in_frame = rem + (uint32_t)(want - n);
+                    for (uint32_t k = rem; k < end_in_frame; k++) {
+                        uint64_t boff = hdr + 1 + (k >> 1);
+                        if (boff >= wb->size) { out[y + n++] = 0; continue; }
+                        uint8_t b = data[boff];
+                        int nib = (k & 1) ? (int8_t)(b << 4) >> 4 : (int8_t)b >> 4;
+                        int val = (nib * shift + c0 * h0 + c1 * h1 + 1024) >> 11;
+                        if (val > 32767) val = 32767;
+                        else if (val < -32768) val = -32768;
+                        h1 = h0;
+                        h0 = (int16_t)val;
+                        out[y + n++] = h0;
+                    }
+                    frame++;
+                    rem = 0;
+                }
+                cs->h0 = h0;
+                cs->h1 = h1;
             } else if (v->fmt == 3) {  // PCM float
                 const float *pcm = (const float *)data;
                 uint64_t nsamp = wb->size / 4 / v->chans;
@@ -759,7 +795,10 @@ static void render_frame(Renderer *r, float *stereo, int nch) {
             memcpy(tmp, cs->hist, sizeof cs->hist);
             uint32_t clk_cons = cs->consumed;
             int got = decode_voice(v, c, cs, tmp + HIST, need);
-            if (got < need) memset(tmp + HIST + got, 0, (need - got) * 2);
+            if (got < need) {
+                memset(tmp + HIST + got, 0, (need - got) * 2);
+                if (got > 0 && c == 0 && !v->drop) r->voice_starve++;
+            }
             float pos = cs->fraction;
             for (uint32_t i = 0; i < N; i++, pos += ratio) {
                 int k = (int)pos;
@@ -929,6 +968,7 @@ static void wav_header(FILE *f, uint32_t bytes) {
 // (the sound device's thread) each pull of the mixer's stream: additional_amount > 0 is what it wanted and the stream
 // didn't have - SDL plays silence there, an audible gap (#83 / #84 crackling). Counted for the log (renderer_tick).
 static _Atomic uint64_t g_device_short;
+static _Atomic uint64_t g_update_hold_max;  // (the game's RequestUpdate: its longest hold of the mixer's lock in the window, ns)
 static void SDLCALL device_pull(void *userdata, SDL_AudioStream *stream, int additional_amount, int total_amount) {
     (void)userdata, (void)stream, (void)total_amount;
     if (additional_amount > 0) atomic_fetch_add(&g_device_short, 1);
@@ -953,12 +993,14 @@ static void *renderer_tick(void *arg) {
     // went unscheduled for 17 - 49 ms now and then. With the clock-bounded wait below, three runs each: gaps 0 / 0 / 0
     // at this priority, 2 / 1 without (2026-11-17). ODYSSEY_AUDIO_PRIO=0: the normal priority.
     if (!getenv("ODYSSEY_AUDIO_PRIO") || atoi(getenv("ODYSSEY_AUDIO_PRIO"))) plat_thread_realtime((uint64_t)N * 1000000000ull / r->sample_rate);
-    uint64_t dry = 0, dry_total = 0, dry_t0 = 0, blocks = 0;
+    uint64_t dry = 0, dry_total = 0, dry_t0 = 0, blocks = 0, starve_win = 0;
     uint64_t w_sync = 0, w_lock = 0, w_mix = 0, w_gap = 0, last_put = 0, w_klock = 0;  // (the window's longest waits, ns)
+    int period_bytes = 0;  // (one device period, as the game's samples: the queue grows by it - below)
     if (r->stream) {
         SDL_AudioSpec dev;
         int dev_frames = 0;
         if (SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(r->stream), &dev, &dev_frames) && dev_frames > 0) {
+            period_bytes = dev_frames * (int)r->sample_rate / (dev.freq ? dev.freq : 48000) * nch * (int)sizeof(float);
             int t = (periods * dev_frames * (int)r->sample_rate / (dev.freq ? dev.freq : 48000) + (int)N) * nch * (int)sizeof(float);
             if (t > target) target = t;
             LOG("[audren] device %d Hz (%s), %d frames/period; queue target %d samples\n", dev.freq,
@@ -998,23 +1040,37 @@ static void *renderer_tick(void *arg) {
         // crackling of #83 / #84. ODYSSEY_AUDIO_SYNC_OLD=1: the 16 sleeps, as before (tests).
         static int sync_old = -1;
         if (sync_old < 0) sync_old = getenv("ODYSSEY_AUDIO_SYNC_OLD") != NULL;
+        uint64_t t_lock = 0;
         if (sync_old) {
             for (int i = 0; !nosync && !low && i < 16 && r->state == 0 && atomic_load(&r->updates) < r->signals && !r->quit; i++) {
                 struct timespec ts = {0, 250000};
                 nanosleep(&ts, NULL);
             }
+            t_lock = plat_now_ns();
+            pthread_mutex_lock(&r->lock);
         } else {
-            uint64_t until = t_sync + 4000000ull;
-            int floor_bytes = target - 2 * frame_bytes > frame_bytes ? target - 2 * frame_bytes : frame_bytes;  // (queue kept above this)
-            while (!nosync && !low && r->state == 0 && atomic_load(&r->updates) < r->signals && !r->quit && plat_now_ns() < until &&
-                   (!r->stream || SDL_GetAudioStreamQueued(r->stream) > floor_bytes))
-                SDL_DelayPrecise(200000);  // (0.2 ms, exact: SDL sleeps the bulk and spins the last part)
+            // Condvar wait signaled immediately by request_update() — eliminates the TIME_CRITICAL busy-spin (#209)
+            // that burned up to 80% of a CPU core waiting on the game's audio thread during loads.
+            int floor_bytes = target - 2 * frame_bytes > frame_bytes ? target - 2 * frame_bytes : frame_bytes;
+            pthread_mutex_lock(&r->lock);
+            if (!nosync && !low && r->state == 0 && atomic_load(&r->updates) < r->signals && !r->quit &&
+                (!r->stream || SDL_GetAudioStreamQueued(r->stream) > floor_bytes)) {
+                struct timespec ts;
+                clock_gettime(CLOCK_REALTIME, &ts);
+                ts.tv_nsec += 4000000;
+                if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; }
+                while (r->state == 0 && atomic_load(&r->updates) < r->signals && !r->quit &&
+                       (!r->stream || SDL_GetAudioStreamQueued(r->stream) > floor_bytes)) {
+                    if (pthread_cond_timedwait(&r->sync_cond, &r->lock, &ts) == ETIMEDOUT) break;
+                }
+            }
+            t_lock = plat_now_ns();
         }
-        uint64_t t_lock = plat_now_ns();
-        pthread_mutex_lock(&r->lock);
         uint64_t t_mix = plat_now_ns();
         if (r->state == 0) {
+            uint64_t vs0 = r->voice_starve;
             render_frame(r, out, nch);
+            if (r->voice_starve > vs0 && blocks > 200) starve_win += r->voice_starve - vs0;
             r->elapsed_frames++;
         } else {
             memset(out, 0, frame_bytes);
@@ -1034,10 +1090,24 @@ static void *renderer_tick(void *arg) {
             last_put = tnow;
             if (!dry_t0) dry_t0 = tnow;
             if (tnow - dry_t0 >= 10000000000ull) {
+                uint64_t hold = atomic_exchange(&g_update_hold_max, 0);
                 if (dry) LOG("[audren] the sound device ran dry %llu times in 10 s (%llu in all); longest: between blocks %.1f ms, "
-                             "waiting for the game %.1f, for the lock %.1f, mixing %.1f, signalling %.1f\n", (unsigned long long)dry,
-                             (unsigned long long)dry_total, w_gap / 1e6, w_sync / 1e6, w_lock / 1e6, w_mix / 1e6, w_klock / 1e6);
-                dry = 0, dry_t0 = tnow, w_sync = w_lock = w_mix = w_gap = w_klock = 0;
+                             "waiting for the game %.1f, for the lock %.1f (the game's update held it %.1f), mixing %.1f, signalling %.1f\n",
+                             (unsigned long long)dry, (unsigned long long)dry_total, w_gap / 1e6, w_sync / 1e6, w_lock / 1e6, hold / 1e6,
+                             w_mix / 1e6, w_klock / 1e6);
+                // The queue grows by a device period after 10 s that ran dry 3 times or more, up to 6 periods (~75 ms
+                // on Windows): a slow CPU loading the next kingdom kept the game's audio thread away longer than the
+                // 25 ms queue lasts, and the travel cutscenes stuttered throughout (#209, Ryzen 5 4500U). A PC that
+                // never runs dry keeps the short queue. ODYSSEY_AUDIO_GROW=0: fixed, as before.
+                static int grow = -1;
+                if (grow < 0) grow = !getenv("ODYSSEY_AUDIO_GROW") || atoi(getenv("ODYSSEY_AUDIO_GROW"));
+                if (grow && (dry >= 3 || starve_win >= 8) && period_bytes > 0 && periods < 6) {
+                    periods++;
+                    target += period_bytes;
+                    LOG("[audren] audio underrun (dry %llu, voice starve %llu): queue now %d device periods (%d samples)\n",
+                        (unsigned long long)dry, (unsigned long long)starve_win, periods, target / (nch * (int)sizeof(float)));
+                }
+                dry = 0, starve_win = 0, dry_t0 = tnow, w_sync = w_lock = w_mix = w_gap = w_klock = 0;
             }
             apply_gain(r->stream);
             SDL_PutAudioStreamData(r->stream, out, frame_bytes);
@@ -1198,7 +1268,6 @@ static void update_mix(Renderer *r, const uint8_t *p, int id) {
 
 // RequestUpdate: input is an UpdateDataHeader + sections; write a matching output.
 static void request_update(Renderer *r, IpcReq *req, IpcResp *resp) {
-    atomic_fetch_add(&r->updates, 1);
     IpcBuf *in = in_buf(req, 0), *out = out_buf(req, 0);
     if (!in || !out || !in->size || !out->size) return;
     const uint8_t *ip = (const uint8_t *)(uintptr_t)in->addr;
@@ -1227,7 +1296,15 @@ static void request_update(Renderer *r, IpcReq *req, IpcResp *resp) {
     uint32_t *oh = (uint32_t *)op;
     oh[0] = h[0];
     uint32_t o = 0x40;
+    // (#209: the mixer - a realtime thread - waits on this lock, and the game's thread holding it, at its own normal
+    // priority, was switched out by a busy CPU in the middle: held 188 ms on two cores while a kingdom loaded, the sound
+    // ran dry throughout the travel cutscene. The game's thread now runs this short section at the mixer's priority.
+    // ODYSSEY_AUDIO_BOOST=0: as before.)
+    static int boost_on = -1;
+    if (boost_on < 0) boost_on = !getenv("ODYSSEY_AUDIO_BOOST") || atoi(getenv("ODYSSEY_AUDIO_BOOST"));
+    int boost_old = boost_on ? plat_thread_boost_begin() : 0;
     pthread_mutex_lock(&r->lock);
+    uint64_t t_held = plat_now_ns();  // (how long the game's update holds the mixer's lock: g_update_hold_max)
     // memory pools: acknowledge attach/detach requests
     const uint8_t *pin = ip + 0x40 + behavior_sz;
     oh[2] = npools * 0x10;
@@ -1311,7 +1388,14 @@ static void request_update(Renderer *r, IpcReq *req, IpcResp *resp) {
         }
     }
     uint64_t elapsed = r->elapsed_frames;
+    atomic_fetch_add(&r->updates, 1);
+    pthread_cond_signal(&r->sync_cond);
+    {
+        uint64_t held = plat_now_ns() - t_held, m = atomic_load(&g_update_hold_max);
+        while (held > m && !atomic_compare_exchange_weak(&g_update_hold_max, &m, held)) {}
+    }
     pthread_mutex_unlock(&r->lock);
+    if (boost_on) plat_thread_boost_end(boost_old);
     oh[8] = perf_sz ? 0x10 : 0;
     o += oh[8];
     oh[1] = 0xB0;  // behavior / error info
@@ -1402,6 +1486,7 @@ SERVICE("audren:u", audren_u) {
         if (r->voices > 1024) r->voices = 1024;
         r->nmix = r->submixes + 1;
         pthread_mutex_init(&r->lock, NULL);
+        pthread_cond_init(&r->sync_cond, NULL);
         r->voice = calloc(r->voices, sizeof(Voice));
         r->chres = calloc(r->voices, sizeof(ChanRes));
         r->chst = calloc(r->voices, sizeof(ChanState));
@@ -1440,7 +1525,8 @@ typedef struct AudioOut {
     uint64_t played;
     pthread_mutex_t lock;
     pthread_t thread;
-    volatile bool quit;  // reboot (audio_reset)
+    volatile bool quit;  // reboot (audio_stop_threads)
+    bool joined;         // (its thread was quit and joined: audio_stop_threads, then audio_reset frees)
 } AudioOut;
 
 // Every renderer / audio out of this boot: a reboot stops their threads (they read guest memory and signal this
@@ -1457,9 +1543,41 @@ static void audio_track(Renderer *r, AudioOut *a) {
     pthread_mutex_unlock(&g_track_lock);
 }
 
-static void audout_free(AudioOut *a) {
+// Quit and join one thread once (audio_stop_threads, audio_reset, audout_close). The mixer and audout threads check
+// quit at least once a millisecond and between mixing blocks: a join never waits out a long sleep.
+static void renderer_stop(Renderer *r) {
+    pthread_mutex_lock(&r->lock);
+    r->quit = true;
+    pthread_cond_broadcast(&r->sync_cond);
+    pthread_mutex_unlock(&r->lock);
+    if (!r->joined) { pthread_join(r->thread, NULL); r->joined = true; }
+}
+static void audout_stop(AudioOut *a) {
     a->quit = true;
-    pthread_join(a->thread, NULL);
+    if (!a->joined) { pthread_join(a->thread, NULL); a->joined = true; }
+}
+
+// Reboot, before the renderer lets go of the guest heap (runtime/main.c teardown: backend_reset unmaps the placed heap
+// on Linux): the mixer reads the game's wave data and the audout thread its output buffers, both in guest memory. Stop
+// them first; audio_reset (an RT_ON_RESET hook, after backend_reset) then only frees them. Idempotent. A renderer / audio
+// out opened later on (none can after the guest threads stopped) is not touched here.
+void audio_stop_threads(void) {
+    Renderer *rens[8];
+    AudioOut *outs[8];
+    pthread_mutex_lock(&g_track_lock);
+    memcpy(rens, g_rens, sizeof rens);
+    memcpy(outs, g_outs, sizeof outs);
+    pthread_mutex_unlock(&g_track_lock);
+    int n = 0;
+    for (int i = 0; i < 8; i++) {
+        if (rens[i]) renderer_stop(rens[i]), n++;
+        if (outs[i]) audout_stop(outs[i]), n++;
+    }
+    if (n) LOG("[audio] reboot: %d threads stopped before the guest heap goes\n", n);
+}
+
+static void audout_free(AudioOut *a) {
+    audout_stop(a);
     if (a->stream) SDL_DestroyAudioStream(a->stream);
     if (a->wav) fclose(a->wav);
     free(a);
@@ -1484,8 +1602,7 @@ RT_ON_RESET(audio_reset) {
     for (int i = 0; i < 8; i++) {
         Renderer *r = g_rens[i];
         if (r) {
-            r->quit = true;
-            pthread_join(r->thread, NULL);
+            renderer_stop(r);  // (the reboot's quiesce already did: runtime/main.c)
             if (r->stream) SDL_DestroyAudioStream(r->stream);
             if (r->wav) { wav_header(r->wav, r->wav_bytes); fclose(r->wav); }
             for (uint32_t m = 0; m < r->nmix; m++) free(r->mix[m].buf);

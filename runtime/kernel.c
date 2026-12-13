@@ -1,4 +1,9 @@
 // A small Horizon kernel: handles, threads, synchronization, memory, and the SVC dispatcher.
+#ifdef _WIN32
+#include <windows.h>
+#endif
+#include <errno.h>  // (a platform call's reason, in the svc 0x74/0x75 errors)
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -72,9 +77,14 @@ static KThread *g_syncwaiters;
 static void wake(KThread *t) { pthread_cond_signal(&t->cond); }
 
 void kernel_signal(KObject *o) {
-    // caller holds g_klock
+    // caller holds g_klock: wake only threads actually waiting on `o` (avoids 440 Hz global thundering herd)
     o->signaled = true;
-    for (KThread *t = g_syncwaiters; t; t = t->snext) wake(t);
+    for (KThread *t = g_syncwaiters; t; t = t->snext) {
+        if (t->sync_n > 16) { wake(t); continue; }
+        for (int i = 0; i < t->sync_n; i++) {
+            if (t->sync_objs[i] == o) { wake(t); break; }
+        }
+    }
 }
 
 // ------------------------------------------------------------------ time
@@ -116,54 +126,116 @@ static bool kwait(int64_t timeout_ns, const struct timespec *ts) {
 typedef struct { uint64_t addr, size; uint32_t type, perm; } Region;
 static Region regions[1024];
 static int nregions;
+static pthread_mutex_t g_reg_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t heap_size;
+static uint64_t heap_at;  // the heap's offset from HEAP_BASE: 0, but for ODYSSEY_TEST_HEAP_AT_MB (SetHeapSize)
 static uint64_t tls_next = TLS_BASE;
-uint64_t kernel_heap_size(void) { return heap_size; }  // bytes from HEAP_BASE set by SetHeapSize
+uint64_t kernel_heap_size(void) { return heap_size ? heap_at + heap_size : 0; }  // bytes from HEAP_BASE to the heap's end
+
+// ---- Extended memory (rt.h HEAP_MAX; #279): the game's heap may grow to 8 GB instead of 3.25 GB. HD texture packs
+// made for the Switch emulators' 8 GB memory option patch the game so its root heap is ~6 GB; with the usual limit
+// SetHeapSize refuses and the game halts (WorldHeapResource). Settings > Mods & Online > Extended memory
+// (settings.ini extended_memory, off by default); ODYSSEY_EXTENDED_MEMORY=1 / 0 overrides it. Decided once, before the
+// first boot: the guest window grows by the heap's extra 4.75 GB of address space (only address space: the heap the
+// game asks for is committed as before - the unmodded game asks for the same 3120 / 3200 MB either way), the renderer
+// imports the heap in windows (nvn/vulkan/exec.c gwin_decide) and leaves out the Linux placed heap.
+// Off: every limit, address and the renderer's path are exactly as before. macOS: not available (platform/macos.c).
+bool rt_extended_memory(void) { return g_heap_max > HEAP_MAX_DEFAULT; }
+void kernel_memory_layout_init(bool setting) {
+    static bool done;
+    if (done) return;
+    done = true;
+    const char *e = getenv("ODYSSEY_EXTENDED_MEMORY");
+    bool want = e && *e ? atoi(e) != 0 : setting;
+    if (!want) return;
+    if (!plat_extend_guest(GUEST_RESERVE_LO, GUEST_HI, GUEST_HI_EXTENDED)) {
+#ifdef __APPLE__
+        LOG("[kernel] Extended memory isn't available on macOS: the game's heap stays at most %llu MB\n",
+            (unsigned long long)(HEAP_MAX >> 20));
+#else
+        LOG("[kernel] Extended memory: the guest window couldn't grow this start - the game's heap stays at most %llu MB\n",
+            (unsigned long long)(HEAP_MAX >> 20));
+#endif
+        return;
+    }
+    g_guest_hi = GUEST_HI_EXTENDED;
+    g_heap_max = HEAP_MAX_EXTENDED;
+    LOG("[kernel] Extended memory on: the game's heap may grow to %llu MB (guest window %llx-%llx)\n",
+        (unsigned long long)(HEAP_MAX >> 20), (unsigned long long)GUEST_LO, (unsigned long long)GUEST_HI);
+}
 // Writable guest data regions (heap, mapped/physical memory, module .data): for debug/runtime memory scans.
 int kernel_data_regions(uint64_t *addr, uint64_t *size, int max) {
     int n = 0;
+    pthread_mutex_lock(&g_reg_lock);
     for (int i = 0; i < nregions && n < max; i++)
         if ((regions[i].perm & 2) && regions[i].type != 0xB && regions[i].type != 0xC) {
             addr[n] = regions[i].addr; size[n] = regions[i].size; n++;
         }
+    pthread_mutex_unlock(&g_reg_lock);
     return n;
 }
 
 static void region_insert(uint64_t addr, uint64_t size, uint32_t type, uint32_t perm, bool commit) {
-    if (nregions == 1024) FATAL("too many regions\n");
     if (commit) plat_commit(addr, size);  // back it before the OS writes there (Windows: file reads into the heap)
+    pthread_mutex_lock(&g_reg_lock);
+    if (nregions == 1024) { pthread_mutex_unlock(&g_reg_lock); FATAL("too many regions\n"); }
     int i = nregions++;
     while (i > 0 && regions[i - 1].addr > addr) { regions[i] = regions[i - 1]; i--; }
     regions[i] = (Region){addr, size, type, perm};
+    pthread_mutex_unlock(&g_reg_lock);
 }
 static void region_add(uint64_t addr, uint64_t size, uint32_t type, uint32_t perm) { region_insert(addr, size, type, perm, true); }
 
 static void region_remove(uint64_t addr) {
+    pthread_mutex_lock(&g_reg_lock);
     for (int i = 0; i < nregions; i++) {
         if (regions[i].addr == addr) {
             memmove(&regions[i], &regions[i + 1], (nregions - i - 1) * sizeof(Region));
             nregions--;
+            pthread_mutex_unlock(&g_reg_lock);
             return;
         }
     }
+    pthread_mutex_unlock(&g_reg_lock);
+}
+
+// A code mod's rtld slot (rt.h RTLD_BASE/RTLD_SIZE: below the window; on macOS at a free 16 MB of its own, 0: none this
+// boot) and its aliases (rtld.c: a module's RW view of its .text and .rodata, where the code mod writes the game's code)
+// are listed like the window's memory, so the SDK never maps over them and QueryMemory tells where an alias is. Vanilla:
+// nothing is on either.
+static bool in_rtld_slot(uint64_t addr) {
+    uint64_t base = RTLD_BASE;  // (a constant outside macOS)
+    return rtld_on() && base && addr >= base && addr < base + RTLD_SIZE;
+}
+static bool rtld_alias_contains(uint64_t addr) {
+    for (int i = 0, n = rtld_alias_count(); i < n; i++) {
+        uint64_t a, s, src;
+        if (rtld_alias_at(i, &a, &s, &src) && addr >= a && addr < a + s) return true;
+    }
+    return false;
 }
 
 // Only the reserved guest window [GUEST_LO, GUEST_HI) can hold guest memory: the address space around it is reported
 // inaccessible (type 0x10), not free. Reported free, the SDK's random pick for a mapping could land outside the window
 // (seen once: the hid shared memory at 0x7af5cdf400) - on host memory, or on nothing (a crash at start-up).
+// That is the whole gap below the window too, on macOS most of it: macOS keeps 0xFC0000000-0x7000000000 for itself, and
+// the code mod's rtld slot sits below that (rt.h RTLD_BASE). Nothing of it is ever reported usable.
+// (A code mod's rtld is below the window: its slot and its aliases are listed like the window's memory - kernel_init -
+// and an address in the slot, or on an alias, is answered from that list, as rtld.c's search of the ASLR region reads it.)
 static void query_memory(uint64_t addr, uint64_t out) {
     uint64_t prev_end = GUEST_LO;
     uint64_t info[5] = {0};  // addr, size, type|attr<<32, perm|ipc<<32, device|pad<<32
     static int old = -1;  // (ODYSSEY_QUERY_OLD=1: as before - everything outside the window free; for A/B tests)
     if (old < 0) old = ENV("ODYSSEY_QUERY_OLD") != NULL;
     if (old) prev_end = 0;
-    else if (addr < GUEST_LO || addr >= GUEST_HI) {
+    else if ((addr < GUEST_LO || addr >= GUEST_HI) && !in_rtld_slot(addr)) {
         info[0] = addr < GUEST_LO ? 0 : GUEST_HI;
         info[1] = addr < GUEST_LO ? GUEST_LO : (1ull << 39) - GUEST_HI;
         info[2] = 0x10;
         memcpy((void *)out, info, 0x28);
         return;
     }
+    pthread_mutex_lock(&g_reg_lock);
     for (int i = 0; i < nregions; i++) {
         Region *r = &regions[i];
         if (addr >= r->addr && addr < r->addr + r->size) {
@@ -171,20 +243,29 @@ static void query_memory(uint64_t addr, uint64_t out) {
             info[1] = r->size;
             info[2] = r->type;
             info[3] = r->perm;
+            pthread_mutex_unlock(&g_reg_lock);
             memcpy((void *)out, info, 0x28);
             return;
         }
         if (addr < r->addr) {
             info[0] = prev_end;
             info[1] = r->addr - prev_end;
+            pthread_mutex_unlock(&g_reg_lock);
             memcpy((void *)out, info, 0x28);
             return;
         }
         prev_end = r->addr + r->size;
     }
+    pthread_mutex_unlock(&g_reg_lock);
     info[0] = prev_end;
     info[1] = (old ? 1ull << 39 : GUEST_HI) - prev_end;
     memcpy((void *)out, info, 0x28);
+}
+
+uint32_t kernel_query_type(uint64_t addr) {
+    uint64_t info[5];
+    query_memory(addr, (uint64_t)(uintptr_t)info);
+    return (uint32_t)info[2];
 }
 
 // A mapping the guest asks for must be inside the window (see query_memory); logged, so a report shows it if not
@@ -194,6 +275,12 @@ static void check_map(const char *what, uint64_t addr, uint64_t size) {
             (unsigned long long)addr, (unsigned long long)size, (unsigned long long)HLE_HEAP,
             (unsigned long long)(HLE_HEAP + HLE_HEAP_SIZE), (unsigned long long)HLE_BASE, (unsigned long long)(HLE_BASE + HLE_SIZE));
     if (addr >= GUEST_LO && addr + size <= GUEST_HI) return;
+    // (a code mod's own: rtld's slot and the aliases, both below the window. macOS' slot is 0 when there was no free
+    // 16 MB for it, and the mod doesn't run then - base 0 is never "any address below the window")
+    uint64_t rtld_base = RTLD_BASE;
+    if (rtld_on() && rtld_base && addr >= rtld_base && addr + size <= GUEST_LO &&
+        (in_rtld_slot(addr) || rtld_alias_contains(addr)))
+        return;
     LOG("[kernel] %s at %llx+%llx: outside the guest window %llx-%llx\n", what, (unsigned long long)addr,
         (unsigned long long)size, (unsigned long long)GUEST_LO, (unsigned long long)GUEST_HI);
 }
@@ -211,11 +298,43 @@ static uint64_t next_thread_id = 0x50;
 volatile int g_rt_unwind;
 static KThread *g_threads;  // every thread of this boot (g_klock)
 
+// Host waits that only end when their service asked (a blocking host call: bsd.c's sockets): registered by the service
+// before use, run as unwinding starts (see rt_unwind_hook, rt.h). kernel.c doesn't know the services.
+#define MAX_UNWIND_HOOKS 4
+static void (*unwind_hooks[MAX_UNWIND_HOOKS])(void);
+static int n_unwind_hooks;
+
+void rt_unwind_hook(void (*fn)(void)) {
+    if (!fn) return;
+    for (int i = 0; i < n_unwind_hooks; i++)
+        if (unwind_hooks[i] == fn) return;
+    if (n_unwind_hooks < MAX_UNWIND_HOOKS) unwind_hooks[n_unwind_hooks++] = fn;
+}
+
+// Reboot's first step: the guest threads are told to stop, and the host waits that would otherwise sit in the host
+// kernel until data comes end now. (A thread that reaches such a call after this is not left there: bsd_handler runs
+// bsd_reboot_stop as its first act while g_rt_unwind is set, bsd.c.)
+static void unwind_start(void) {
+    g_rt_unwind = 1;
+    for (int i = 0; i < n_unwind_hooks; i++) unwind_hooks[i]();
+}
+
 void rt_unwind_point(void) {
     if (__builtin_expect(g_rt_unwind, 0) && t_cur) longjmp(t_cur->unwind, 1);
 }
 
 static KThread *g_main_kthread;  // (the game's main thread: the sampler's ODYSSEY_SAMPLE_THREAD=main)
+// The game's time-critical threads - Switch priority 30 or higher (a lower number): its sound threads at 28 - one step
+// above normal on the host too. All of the game's threads ran at the host's normal priority, so on a CPU with few
+// threads the loading threads of a kingdom trip (7 of them, priority 43-48) and the renderer's took the sound thread's
+// turns and the music cut out (#209). Only raised - the loaders stay normal: one starved below normal while holding a
+// core's gate would hold up the main thread. ODYSSEY_GUEST_PRIO_HIGH=<n>: up to that priority (0: none raised).
+static bool guest_prio_high(int prio) {
+    static int limit = -2;
+    if (limit == -2) limit = ENV("ODYSSEY_GUEST_PRIO_HIGH") ? atoi(ENV("ODYSSEY_GUEST_PRIO_HIGH")) : 30;
+    return limit > 0 && prio <= limit;
+}
+
 static void *thread_main(void *arg) {
     KThread *t = arg;
     t_cur = t;
@@ -223,6 +342,7 @@ static void *thread_main(void *arg) {
     { char tn[16]; snprintf(tn, sizeof tn, "g%llu c%d p%d", (unsigned long long)t->id, t->gate, t->prio); prctl(PR_SET_NAME, tn); }
 #endif
     crash_handler_install();
+    if (guest_prio_high(t->prio) || t == g_main_kthread) plat_thread_guest_priority(true);
     if (t == g_main_kthread) { extern void sampler_main_thread(void); sampler_main_thread(); }
     rt_set_fpcr(0);
     if (!setjmp(t->unwind)) {
@@ -245,6 +365,7 @@ static void *thread_main(void *arg) {
 static KThread *thread_new(uint64_t entry, uint64_t arg, uint64_t stack_top, int prio, int core) {
     KThread *t = calloc(1, sizeof *t);
     pthread_cond_init(&t->cond, NULL);
+    pthread_cond_init(&t->gcond, NULL);
     t->obj.type = KOBJ_THREAD;
     t->entry = entry;
     t->prio = prio;
@@ -347,8 +468,14 @@ static void gate_update_preempt(Gate *g) {  // (gate mutex held)
     g->preempt = g->owner && b && b->prio < g->owner->prio;
     bool any = false;
     for (int i = 0; i < GATE_CORES; i++) any |= g_gates[i].preempt;
-    if (any) __atomic_or_fetch(&g_fnprof, 2, __ATOMIC_RELAXED);
-    else __atomic_and_fetch(&g_fnprof, ~2, __ATOMIC_RELAXED);
+    // Avoid dirtying g_fnprof's cache line on every gate_enter/gate_leave when bit 1 hasn't changed:
+    // every lifted guest function reads g_fnprof on entry (FN_ENTER), so unconditional atomic RMW caused
+    // cross-core cache-line bouncing across all threads.
+    bool had = (__atomic_load_n(&g_fnprof, __ATOMIC_RELAXED) & 2) != 0;
+    if (any != had) {
+        if (any) __atomic_or_fetch(&g_fnprof, 2, __ATOMIC_RELAXED);
+        else __atomic_and_fetch(&g_fnprof, ~2, __ATOMIC_RELAXED);
+    }
 }
 
 static void gate_leave(KThread *t) {
@@ -358,16 +485,24 @@ static void gate_leave(KThread *t) {
     t->gate_held = false;
     if (g->owner == t) g->owner = NULL;
     gate_update_preempt(g);
-    pthread_cond_broadcast(&g->cv);
+    KThread *next = gate_best(g);
+    if (next) pthread_cond_signal(&next->gcond);
     pthread_mutex_unlock(&g->m);
 }
 
+_Atomic uint64_t g_gt_gate_ns;  // (vulkan/exec.c [hitch] game-thread core-gate wait breakdown)
 static void gate_enter(KThread *t) {
     if (!t || t->gate_held || t->ungated > 0 || !gates_on()) return;
     if (t->gate_want != t->gate) t->gate = t->gate_want;  // (SetThreadCoreMask since: the new core from now on)
     if (t->gate < 0) return;
     Gate *g = &g_gates[t->gate];
     pthread_mutex_lock(&g->m);
+    if (!g->owner && !g->waiters) {  // uncontended fast path: skip clock queries, waiter list link/unlink, and preempt update
+        g->owner = t;
+        t->gate_held = true;
+        pthread_mutex_unlock(&g->m);
+        return;
+    }
     t->gate_ticket = ++g->ticket;
     t->gnext = g->waiters;
     g->waiters = t;
@@ -395,7 +530,7 @@ static void gate_enter(KThread *t) {
         gate_update_preempt(g);
         struct timespec ts;
         deadline(&ts, 2000000);
-        pthread_cond_timedwait(&g->cv, &g->m, &ts);
+        pthread_cond_timedwait(&t->gcond, &g->m, &ts);
         if (g_rt_unwind) { give_up = true; break; }
         if (plat_now_ns() - t0 > GATE_GIVE_UP_MS * 1000000ull) {
             static _Atomic int nlog;
@@ -417,6 +552,8 @@ static void gate_enter(KThread *t) {
     pthread_mutex_unlock(&g->m);
     uint64_t waited = plat_now_ns() - t0;
     g_blocked_ns += waited;
+    if (t == g_main_kthread)
+        atomic_fetch_add_explicit(&g_gt_gate_ns, waited, memory_order_relaxed);
     // ODYSSEY_LOG_GATE_MS=<ms>: waits for a core longer than that (a game thread kept from running: stutters)
     static double log_ms = -2;
     if (log_ms == -2) log_ms = getenv("ODYSSEY_LOG_GATE_MS") ? atof(getenv("ODYSSEY_LOG_GATE_MS")) : -1;
@@ -696,14 +833,16 @@ static uint32_t svc_wait_synchronization(uint64_t handles_ptr, int32_t count, in
             }
     }
     for (;;) {
+        t->sync_n = count;
         for (int i = 0; i < count; i++) {
             KObject *o = handle_get(hs[i]);
-            if (!o) { r = R_INVALID_HANDLE; goto out; }
-            if (o->signaled) { *index = i; r = R_OK; goto out; }
+            if (!o) { t->sync_n = 0; r = R_INVALID_HANDLE; goto out; }
+            if (i < 16) t->sync_objs[i] = o;
+            if (o->signaled) { t->sync_n = 0; *index = i; r = R_OK; goto out; }
         }
-        if (t->cancel) { t->cancel = false; r = R_CANCELLED; goto out; }
-        if (g_rt_unwind) { r = R_CANCELLED; goto out; }
-        if (timeout == 0) { r = R_TIMEOUT; goto out; }
+        if (t->cancel) { t->cancel = false; t->sync_n = 0; r = R_CANCELLED; goto out; }
+        if (g_rt_unwind) { t->sync_n = 0; r = R_CANCELLED; goto out; }
+        if (timeout == 0) { t->sync_n = 0; r = R_TIMEOUT; goto out; }
         t->in_sync_wait = true;
         t->snext = g_syncwaiters;
         g_syncwaiters = t;
@@ -711,6 +850,7 @@ static uint32_t svc_wait_synchronization(uint64_t handles_ptr, int32_t count, in
         for (KThread **p = &g_syncwaiters; *p; p = &(*p)->snext)
             if (*p == t) { *p = t->snext; break; }
         t->in_sync_wait = false;
+        t->sync_n = 0;
         if (!ok) { r = R_TIMEOUT; goto out; }
     }
 out:
@@ -788,7 +928,35 @@ static void svc_impl(Cpu *c, uint32_t imm, uint64_t pc) {
     switch (imm) {
     case 0x01: {  // SetHeapSize
         uint64_t size = x[1];
-        if (size > HEAP_MAX) { x[0] = R_OUT_OF_RESOURCE; break; }
+        // (ODYSSEY_TEST_HEAP_MB=<MB> - a test: a heap that big instead of a smaller one the game asks for, as a texture
+        // pack's patched game would ask; the game itself still uses only what it asked for. Off: refused, as such a game's)
+        if (size) {
+            const char *e = getenv("ODYSSEY_TEST_HEAP_MB");
+            uint64_t want = e ? strtoull(e, NULL, 10) << 20 : 0;
+            if (want > size) size = want;
+        }
+        // (ODYSSEY_TEST_HEAP_AT_MB=<MB>, Extended memory only - a test: the heap starts that far above HEAP_BASE, so
+        // everything the game keeps in it - its textures, buffers, shader programs - is past the usual 3.25 GB limit,
+        // as a texture pack's would be. The gap below it is listed inaccessible: nothing else is mapped there.)
+        if (!heap_size && !heap_at && size && rt_extended_memory()) {
+            const char *e = getenv("ODYSSEY_TEST_HEAP_AT_MB");
+            uint64_t at = e ? (strtoull(e, NULL, 10) << 20) & ~((2ull << 20) - 1) : 0;
+            if (at && at + size <= HEAP_MAX) {
+                heap_at = at;
+                region_insert(HEAP_BASE, at, 0x10, 0, false);
+                LOG("[kernel] test: the game's heap starts %llu MB above its usual place (ODYSSEY_TEST_HEAP_AT_MB)\n",
+                    (unsigned long long)(at >> 20));
+            }
+        }
+        if (heap_at + size > HEAP_MAX) {
+            LOG("[kernel] SetHeapSize %llu MB refused: over the %llu MB the game's heap can have%s\n",
+                (unsigned long long)(size >> 20), (unsigned long long)((HEAP_MAX - heap_at) >> 20),
+                rt_extended_memory() ? "" : " (a texture pack's code patch? Settings > Mods & Online > Extended memory)");
+            x[0] = R_OUT_OF_RESOURCE;
+            break;
+        }
+        LOG("[kernel] SetHeapSize %llu MB (at most %llu MB)\n", (unsigned long long)(size >> 20),
+            (unsigned long long)((HEAP_MAX - heap_at) >> 20));
 #ifdef __linux__
         if (!heap_size && size) {
             extern void backend_prepare_guest_heap(uint64_t);
@@ -796,10 +964,10 @@ static void svc_impl(Cpu *c, uint32_t imm, uint64_t pc) {
         }
 #endif
         heap_size = size;
-        region_remove(HEAP_BASE);
-        if (size) region_add(HEAP_BASE, size, 5, 3);
+        region_remove(HEAP_BASE + heap_at);
+        if (size) region_add(HEAP_BASE + heap_at, size, 5, 3);
         x[0] = R_OK;
-        x[1] = HEAP_BASE;
+        x[1] = HEAP_BASE + heap_at;
         break;
     }
     case 0x02: case 0x03: x[0] = R_OK; break;  // SetMemoryPermission / SetMemoryAttribute
@@ -858,7 +1026,15 @@ static void svc_impl(Cpu *c, uint32_t imm, uint64_t pc) {
     }
     case 0x0D: {  // SetThreadPriority
         KObject *o = handle_get((uint32_t)x[0]);
-        if (o) ((KThread *)o)->prio = (int)x[1];
+        if (o && o->type == KOBJ_THREAD) {
+            KThread *th = (KThread *)o;
+            th->prio = (int)x[1];
+            bool high = guest_prio_high(th->prio);
+            if (th == t_cur) plat_thread_guest_priority(high);
+#ifdef _WIN32
+            else if (th->win_handle) SetThreadPriority((HANDLE)th->win_handle, high ? THREAD_PRIORITY_ABOVE_NORMAL : THREAD_PRIORITY_NORMAL);
+#endif
+        }
         x[0] = o ? R_OK : R_INVALID_HANDLE;
         break;
     }
@@ -988,7 +1164,9 @@ static void svc_impl(Cpu *c, uint32_t imm, uint64_t pc) {
         case 3: v = ALIAS_SIZE; break;
         case 4: v = HEAP_BASE; break;
         case 5: v = HEAP_MAX; break;
-        case 6: case 21: v = 0xCD500000ull; break;  // application memory (3.2 GB, as on hardware)
+        // application memory (3.2 GB, as on hardware; Extended memory: plus the heap's extra, as the emulators' 8 GB
+        // memory option reports more)
+        case 6: case 21: v = 0xCD500000ull + (HEAP_MAX - HEAP_MAX_DEFAULT); break;
         case 7: case 22: v = heap_size + 0x4000000; break;
         case 8: v = 0; break;
         case 9: v = 0; break;
@@ -1000,6 +1178,9 @@ static void svc_impl(Cpu *c, uint32_t imm, uint64_t pc) {
         case 16: case 17: v = 0; break;
         case 18: v = 0x01006BB00C6F0000ull; break;
         case 20: v = 0; break;
+        case 65001:  // InfoType_MesosphereCurrentProcess: the current process's handle (a code mod's getProcessHandleMesosphere)
+            v = PSEUDO_PROCESS;
+            break;
         default: r = R_INVALID_ENUM; LOG("[kernel] GetInfo unknown id %u/%llu\n", id0, x[3]);
         }
         x[0] = r;
@@ -1016,6 +1197,60 @@ static void svc_impl(Cpu *c, uint32_t imm, uint64_t pc) {
         region_remove(x[0]);
         x[0] = R_OK;
         break;
+    case 0x73:  // SetProcessMemoryPermission: none of the game's calls, and not a code mod's (rtld.c)
+        if (!loader_module("subsdk4")) FATAL("unimplemented svc 0x%x at %llx (x0=%llx x1=%llx x2=%llx)\n", imm, pc, x[0], x[1], x[2]);
+        x[0] = R_OK;  // (a code mod and something it calls: the pages are the runtime's own, read/write already)
+        break;
+    case 0x74: case 0x75: {  // MapProcessMemory(dst, process, src, size) / UnmapProcessMemory(dst, process, src, size)
+        // A code mod's LibHakkun (hk/hook/MapUtil.cpp mapRoToRw) maps an RW alias of each module's .text and .rodata with
+        // svc 0x74, of its own process (GetInfo 65001's handle), and writes the game's code through it: the alias has to be
+        // the same physical pages as the original (rtld.c's aliases: platform.h plat_alias - Linux's shared mappings,
+        // macOS' Mach VM remaps, Windows' section views - one per module, made before a code mod's init). Without a code
+        // mod nothing maps an alias: as before.
+        uint64_t process = x[1] & 0xffffffffu, src = x[2], size = x[3];
+        if (!loader_module("subsdk4") || process != PSEUDO_PROCESS)
+            FATAL("unimplemented svc 0x%x at %llx (x0=%llx x1=%llx x2=%llx x3=%llx)\n", imm, pc, x[0], x[1], x[2], x[3]);
+        if (!size || (size & 0xfff) || (x[0] & 0xfff) || (src & 0xfff))
+            FATAL("svc 0x%x: %#llx <- %#llx+%#llx: not whole pages\n", imm, (unsigned long long)x[0],
+                  (unsigned long long)src, (unsigned long long)size);
+        if (x[0] < src + size && src < x[0] + size)
+            FATAL("svc 0x%x: the alias at %#llx+%#llx is its source %#llx\n", imm, (unsigned long long)x[0],
+                  (unsigned long long)size, (unsigned long long)src);
+        if (imm == 0x74) {
+            // the source: pages of a loaded image (shared memory with a code mod: loader.c), the destination free
+            bool in_image = false;
+            Module *r = loader_rtld_module();
+            for (int i = -1; i < g_nmodules && !in_image; i++) {
+                Module *m = i < 0 ? r : &g_modules[i];
+                in_image = m && src >= m->base && src + size <= m->base + m->size;
+            }
+            uint64_t info[5];
+            query_memory(x[0], (uint64_t)(uintptr_t)info);
+            if (!in_image || info[2] != 0 || x[0] + size > info[0] + info[1]) {
+                LOG("[kernel] svc 0x74: %#llx <- %#llx+%#llx refused (%s)\n", (unsigned long long)x[0], (unsigned long long)src,
+                    (unsigned long long)size, in_image ? "the destination isn't free" : "the source isn't a module's");
+                x[0] = R_INVALID_ADDRESS;
+                break;
+            }
+            if (!plat_alias(x[0], src, size))
+                FATAL("svc 0x74: no alias of %#llx+%#llx at %#llx: the alias isn't at the same offset in its page as its "
+                      "source, and Windows and macOS can only share a page there: this build of the mod can't run on this "
+                      "OS (its memory mapping needs Linux; use the recomp fork's build)\n", (unsigned long long)src,
+                      (unsigned long long)size, (unsigned long long)x[0]);
+            region_insert(x[0], size, 7, 3, false);  // (MemoryState_Alias: what QueryMemory says there, so nothing maps over it)
+            LOG("[kernel] MapProcessMemory %#llx <- %#llx+%#llx (a code mod's RW alias)\n", (unsigned long long)x[0],
+                (unsigned long long)src, (unsigned long long)size);
+            x[0] = R_OK;
+            break;
+        }
+        if (!plat_unalias(x[0], size)) {
+            x[0] = R_INVALID_ADDRESS;
+            break;
+        }
+        region_remove(x[0]);
+        x[0] = R_OK;
+        break;
+    }
     case 0x34: x[0] = svc_wait_for_address(x[0], (uint32_t)x[1], (int32_t)x[2], (int64_t)x[3]); break;
     case 0x35: x[0] = svc_signal_to_address(x[0], (uint32_t)x[1], (int32_t)x[2], (int32_t)x[3]); break;
     case 0x45: {  // CreateEvent -> w1 writable, w2 readable
@@ -1034,7 +1269,7 @@ static void svc_impl(Cpu *c, uint32_t imm, uint64_t pc) {
 
 // Reboot, step 1: stop every guest thread (see rt_unwind_point) and join it. `idle` keeps the window responsive.
 void kernel_stop_threads(void (*idle)(void)) {
-    g_rt_unwind = 1;
+    unwind_start();  // (g_rt_unwind, then the host waits that registered: a socket call returns now)
     uint64_t t0 = plat_now_ns(), logged = t0;
     for (;;) {
         int live = 0;
@@ -1086,6 +1321,7 @@ void kernel_reset(void) {
     memset(handles, 0, sizeof handles);
     nregions = 0;
     heap_size = 0;
+    heap_at = 0;
     tls_next = TLS_BASE;
     next_thread_id = 0x50;
     g_rt_unwind = 0;
@@ -1135,7 +1371,7 @@ void kernel_init(void) {
         region_insert(HLE_HEAP, HLE_HEAP_SIZE, 0x10, 0, false);
     }
     if (ENV("ODYSSEY_LOG_MAPS")) {  // (what the game is told about the crash's address, the HLE heap, and past the window)
-        static const uint64_t probe[] = {0x7094004000ull, HLE_BASE, 0x7085000000ull, GUEST_HI + 0x1000};
+        const uint64_t probe[] = {0x7094004000ull, HLE_BASE, 0x7085000000ull, GUEST_HI + 0x1000};
         for (int i = 0; i < 4; i++) {
             uint64_t info[5];
             query_memory(probe[i], (uint64_t)(uintptr_t)info);
@@ -1148,6 +1384,31 @@ void kernel_init(void) {
         region_add(m->base + m->text_off, m->ro_off - m->text_off, 3, 5);
         region_add(m->base + m->ro_off, m->data_off - m->ro_off, 3, 1);
         region_add(m->base + m->data_off, m->size - m->data_off, 4, 3);
+    }
+    // A code mod's rtld image (below the window: rt.h RTLD_BASE, on macOS the free 16 MB its reservation found; its
+    // pages, as every module's here) and the RW aliases of every module (rtld.c: made at the boot's start, before a code
+    // mod's init). Both listed, so QueryMemory reports them.
+    uint64_t rb, rs, rto, rts, rro, rrs, rdo, rds;
+    bool rtld_image = loader_rtld_image(&rb, &rs, &rto, &rts, &rro, &rrs, &rdo, &rds);
+    if (rtld_image) {
+        region_add(rb + rto, rro - rto, 3, 5);
+        region_add(rb + rro, rdo - rro, 3, 1);
+        region_add(rb + rdo, rs - rdo, 4, 3);
+    }
+#ifdef __APPLE__
+    // ... and the rest of the slot, below GUEST_LO with the image: the runtime's own reservation, which the guest never
+    // maps. Listed as inaccessible so a query there is answered from this map: the image is the next region below the
+    // window, and the gap after it would otherwise be reported as the space past the window's start (macOS' own range).
+    if (rtld_on() && RTLD_BASE) {
+        uint64_t base = RTLD_BASE, end = base + RTLD_SIZE;
+        uint64_t image_lo = rtld_image ? rb + rto : end, image_hi = rtld_image ? rb + rs : end;
+        if (base < image_lo) region_insert(base, image_lo - base, 0x10, 0, false);
+        if (image_hi < end) region_insert(image_hi, end - image_hi, 0x10, 0, false);
+    }
+#endif
+    for (int i = 0, n = rtld_alias_count(); i < n; i++) {
+        uint64_t addr, size, src;
+        if (rtld_alias_at(i, &addr, &size, &src)) region_insert(addr, size, 7, 3, false);  // (MemoryState_Alias)
     }
     static bool dumper;
     if (!dumper && getenv("ODYSSEY_THREAD_DUMP")) {

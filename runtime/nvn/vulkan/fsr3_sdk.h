@@ -6,7 +6,7 @@ typedef struct {
     VkFormat color_format;
     uint32_t w, h, ow, oh;
     float jitter[2], dt_ms, near_z, far_z, fov_y, sharpness;
-    bool reset, ml;
+    bool reset, ml, hdr;
 } Fsr3Frame;
 typedef struct {
     VkImage depth, motion;
@@ -40,4 +40,5 @@ static inline void vk_fsr3_release(void) {}
 static inline bool vk_fsr3_dispatch(VkCommandBuffer cb, const Fsr3Frame *f) { (void)cb, (void)f; return false; }
 static inline bool vk_fg_active(void) { return false; }
 static inline void vk_fg_prepare(VkCommandBuffer cb, const FgFrame *f) { (void)cb, (void)f; }
+static inline void vk_fg_wait(void) {}
 #endif

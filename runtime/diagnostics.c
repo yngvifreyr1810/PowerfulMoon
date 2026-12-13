@@ -30,6 +30,7 @@ static atomic_uint sequence;
 static atomic_int copy_status = -1;
 int diagnostics_copy_status(void) { return atomic_load(&copy_status); }
 static char build[128] = "unavailable";
+static atomic_bool build_ready;
 static char where_sym[160];        // the faulting code's symbol (dispatch.c rt_fault_report): f_<guest>, module, function
 static uint64_t where_off;
 static atomic_bool where_ready;
@@ -66,6 +67,32 @@ static void parent_name(void) {
 #endif
 }
 
+static int diag_hash_thread(void *arg) {
+    (void)arg;
+    // A small streaming fingerprint identifies private builds sharing a version
+    // number. Compute in the background so startup never blocks hashing a multi-MB exe.
+    char path[1024];
+    if (!plat_exe_path(path, sizeof path)) return 0;
+    FILE *file = fopen(path, "rb");
+    if (!file) return 0;
+    unsigned char *bytes = malloc(65536);
+    if (!bytes) { fclose(file); return 0; }
+    uint64_t hash = 14695981039346656037ull, size = 0;
+    size_t got;
+    while ((got = fread(bytes, 1, 65536, file))) {
+        size += got;
+        for (size_t i = 0; i < got; i++) { hash ^= bytes[i]; hash *= 1099511628211ull; }
+    }
+    if (!ferror(file)) {
+        snprintf(build, sizeof build, "fnv1a64:%016llx (%llu bytes)",
+            (unsigned long long)hash, (unsigned long long)size);
+        atomic_store_explicit(&build_ready, true, memory_order_release);
+    }
+    free(bytes);
+    fclose(file);
+    return 0;
+}
+
 void diagnostics_init(void) {
     start_ns = plat_now_ns();
     parent_name();
@@ -81,21 +108,13 @@ void diagnostics_init(void) {
         strftime(date, sizeof date, "%Y-%m-%d %H:%M:%S UTC", &utc);
         fprintf(stderr, "[session] Super Odyssey PC Recomp %s (%s), %s, started by %s\n", APP_VERSION, SDL_GetPlatform(), date, parent);
     }
-    // A small streaming fingerprint identifies private builds sharing a version
-    // number. Cache it at startup; do not open the binary from a crash handler.
-    char path[1024], bytes[4096];
-    if (!plat_exe_path(path, sizeof path)) return;
-    FILE *file = fopen(path, "rb");
-    if (!file) return;
-    uint64_t hash = 14695981039346656037ull, size = 0;
-    size_t got;
-    while ((got = fread(bytes, 1, sizeof bytes, file))) {
-        size += got;
-        for (size_t i = 0; i < got; i++) { hash ^= (unsigned char)bytes[i]; hash *= 1099511628211ull; }
+    if (getenv("ODYSSEY_DIAG_SYNC")) {
+        diag_hash_thread(NULL);
+    } else {
+        SDL_Thread *th = SDL_CreateThread(diag_hash_thread, "diag-hash", NULL);
+        if (th) SDL_DetachThread(th);
+        else diag_hash_thread(NULL);
     }
-    if (!ferror(file)) snprintf(build, sizeof build, "fnv1a64:%016llx (%llu bytes)",
-        (unsigned long long)hash, (unsigned long long)size);
-    fclose(file);
 }
 
 void diagnostics_gpu(const char *description) {
@@ -243,7 +262,8 @@ static void classify(bool crashed, char *head, size_t hn, char *advice, size_t a
     if (fatal && (has(msg, "out of memory for a texture") || vk == -2 || has(msg, "OUT_OF_DEVICE_MEMORY"))) {
         snprintf(head, hn, "Out of graphics memory (VRAM)");
         snprintf(advice, an, "Lower the internal resolution (Graphics), set Performance > Memory use to Low and close other "
-                 "programs. With integrated graphics, graphics memory is the PC's RAM and page file.");
+                 "programs. With integrated graphics, graphics memory is the PC's RAM and page file: turn on Performance > "
+                 "Low GPU memory mode.");
     } else if (fatal && (vk == -1 || has(msg, "out of host memory") || has(msg, "out of memory") || has(msg, "cannot allocate"))) {
         snprintf(head, hn, "Out of memory (RAM)");
         snprintf(advice, an, "%s", mem_advice);
@@ -437,7 +457,7 @@ static bool write_report(char *path, size_t capacity, bool crash) {
             (unsigned long long)(plat_total_ram() >> 20), game, build_id, parent, signature);
     fprintf(out, "=== This PC ===\nApp: %s\nExecutable fingerprint: %s\nUTC: %s\nOS: %s\n"
                  "CPU: %s (%s)\nLogical processors: %d\nRAM: %llu MiB\nGPU / driver: %s\n"
-                 "Fault: %s\n", APP_VERSION, build, date, os, cpu, feats, SDL_GetNumLogicalCPUCores(),
+                 "Fault: %s\n", APP_VERSION, atomic_load_explicit(&build_ready, memory_order_acquire) ? build : "computing...", date, os, cpu, feats, SDL_GetNumLogicalCPUCores(),
                  (unsigned long long)(plat_total_ram() >> 20), atomic_load(&gpu_ready) ? gpu : "unavailable (see log)",
                  faulted ? fault : "no processor exception (see Crash reason at the top, and the log's last lines)");
     if (main) {

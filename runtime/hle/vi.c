@@ -48,6 +48,10 @@ void vi_display_vblank(uint64_t t) {
     disp_last = t;
     pthread_mutex_unlock(&disp_mx);
 }
+// VSync Off (the present mode immediate: device.c present_mode): an image reaches the screen when it is presented, so
+// the "display's refresh" measured was the game's own pace fed back - the timer followed itself and crept: 16.51 ms a
+// tick instead of 16.67 on the owner's PC (60.6 FPS, the game 1% fast; 2026-11-21). No lock then: the timer's own 60.
+volatile bool g_present_immediate;
 // (the vsync thread) the display's period and the latest time it showed an image, or false: not locked
 static bool disp_lock(uint64_t now, double *period, uint64_t *last) {
     static int on = -1;
@@ -55,7 +59,7 @@ static bool disp_lock(uint64_t now, double *period, uint64_t *last) {
         const char *e = getenv("ODYSSEY_VSYNC_LOCK");
         on = !e || atoi(e);  // (Windows too, since 2026-11-16: the game's timer kept in step with the display)
     }
-    if (!on) return false;
+    if (!on || g_present_immediate) return false;
     pthread_mutex_lock(&disp_mx);
     bool ok = disp_n >= 120 && disp_dev < 1000000 && disp_last && now - disp_last < 500000000ull;
     *period = disp_period, *last = disp_last;
@@ -93,13 +97,18 @@ static void *vsync_thread(void *arg) {
         uint64_t dlast;
         if (disp_lock(next, &dp, &dlast)) {
             static double frac;  // (the period's fraction of a ns, carried)
-            static int64_t lead = -1;
-            if (lead < 0) lead = getenv("ODYSSEY_VSYNC_LOCK_MS") ? (int64_t)(atof(getenv("ODYSSEY_VSYNC_LOCK_MS")) * 1e6) : 9000000;
+            static int64_t lead_override = -2;
+            if (lead_override == -2)
+                lead_override = getenv("ODYSSEY_VSYNC_LOCK_MS") ? (int64_t)(atof(getenv("ODYSSEY_VSYNC_LOCK_MS")) * 1e6) : -1;
             frac += dp;
             uint64_t step = (uint64_t)frac;
             frac -= (double)step;
             next += step;
-            int64_t P = (int64_t)dp, e = ((int64_t)(next - dlast) - lead) % P;  // (how far past the wanted point)
+            // Proportional 55% period lead (~9.17 ms at 60 Hz, ~4.58 ms at 120 Hz, ~2.29 ms at 240 Hz)
+            // so the phase target never wraps past vblank on >= 120 Hz displays.
+            int64_t P = (int64_t)dp;
+            int64_t lead = lead_override >= 0 ? lead_override : (P * 55) / 100;
+            int64_t e = ((int64_t)(next - dlast) - lead) % P;  // (how far past the wanted point)
             if (e < 0) e += P;
             if (e > P / 2) e -= P;
             int64_t adj = -e / 8;

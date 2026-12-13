@@ -50,11 +50,18 @@ def forbidden(parts):
     name = lowered[-1]
     if any(part in DATA_DIRECTORIES for part in lowered):
         # Zig ships these compiler sources under a directory named Cache.
-        if not (
+        zig_cache = (
             lowered[:5] == ZIG_CACHE_HEADERS
             and len(lowered) in {5, 6}
             and (len(lowered) == 5 or name.endswith(".zig"))
-        ):
+        )
+        # Upstream ships read-only code-mod JSON manifests under data/mods/<slug>/.
+        mod_manifest = (
+            lowered[:2] == ("data", "mods")
+            and not any(part in DATA_DIRECTORIES for part in lowered[2:])
+            and (len(lowered) <= 3 or (len(lowered) == 4 and name.endswith(".json")))
+        )
+        if not (zig_cache or mod_manifest):
             return True
     return (
         name in PRIVATE_FILES

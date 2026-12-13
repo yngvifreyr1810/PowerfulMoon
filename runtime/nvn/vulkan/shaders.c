@@ -7,6 +7,7 @@
 #endif
 #include <pthread.h>
 #include <shaderc/shaderc.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -48,7 +49,7 @@ uint64_t vk_spirv_source_key(const char *src, int stage) {
 #include <windows.h>
 #endif
 #define PACK_PATH "cache/shaders.pack"
-#define PACK_LEVEL 9
+#define PACK_LEVEL 3
 typedef struct { uint32_t magic, words; uint64_t key; uint32_t packed, check; } PackRec;  // 24 bytes
 typedef struct { uint64_t key, off; uint32_t packed, words; } PackEnt;
 static pthread_mutex_t pk_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -60,6 +61,57 @@ static HANDLE pk_out = INVALID_HANDLE_VALUE;
 #else
 static int pk_out = -1;
 #endif
+
+// Small reusable pools for ZSTD contexts and read FILE handles so parallel prewarm / shader prep
+// never allocate/free 60,000+ ZSTD contexts or open/close shaders.pack on every shader lookup.
+#define PK_POOL_MAX 16
+static pthread_mutex_t pk_pool_lock = PTHREAD_MUTEX_INITIALIZER;
+static ZSTD_CCtx *pk_cctx_pool[PK_POOL_MAX];
+static int pk_cctx_n;
+static ZSTD_DCtx *pk_dctx_pool[PK_POOL_MAX];
+static int pk_dctx_n;
+static FILE *pk_in_pool[PK_POOL_MAX];
+static int pk_in_n;
+
+static ZSTD_CCtx *pk_cctx_get(void) {
+    pthread_mutex_lock(&pk_pool_lock);
+    ZSTD_CCtx *c = pk_cctx_n > 0 ? pk_cctx_pool[--pk_cctx_n] : NULL;
+    pthread_mutex_unlock(&pk_pool_lock);
+    return c ? c : ZSTD_createCCtx();
+}
+static void pk_cctx_put(ZSTD_CCtx *c) {
+    if (!c) return;
+    pthread_mutex_lock(&pk_pool_lock);
+    if (pk_cctx_n < PK_POOL_MAX) { pk_cctx_pool[pk_cctx_n++] = c; c = NULL; }
+    pthread_mutex_unlock(&pk_pool_lock);
+    if (c) ZSTD_freeCCtx(c);
+}
+static ZSTD_DCtx *pk_dctx_get(void) {
+    pthread_mutex_lock(&pk_pool_lock);
+    ZSTD_DCtx *d = pk_dctx_n > 0 ? pk_dctx_pool[--pk_dctx_n] : NULL;
+    pthread_mutex_unlock(&pk_pool_lock);
+    return d ? d : ZSTD_createDCtx();
+}
+static void pk_dctx_put(ZSTD_DCtx *d) {
+    if (!d) return;
+    pthread_mutex_lock(&pk_pool_lock);
+    if (pk_dctx_n < PK_POOL_MAX) { pk_dctx_pool[pk_dctx_n++] = d; d = NULL; }
+    pthread_mutex_unlock(&pk_pool_lock);
+    if (d) ZSTD_freeDCtx(d);
+}
+static FILE *pk_in_get(void) {
+    pthread_mutex_lock(&pk_pool_lock);
+    FILE *f = pk_in_n > 0 ? pk_in_pool[--pk_in_n] : NULL;
+    pthread_mutex_unlock(&pk_pool_lock);
+    return f ? f : fopen(PACK_PATH, "rb");
+}
+static void pk_in_put(FILE *f) {
+    if (!f) return;
+    pthread_mutex_lock(&pk_pool_lock);
+    if (pk_in_n < PK_POOL_MAX) { pk_in_pool[pk_in_n++] = f; f = NULL; }
+    pthread_mutex_unlock(&pk_pool_lock);
+    if (f) fclose(f);
+}
 
 static uint32_t pk_check(const void *d, size_t n) {
     const uint8_t *b = d;
@@ -98,15 +150,25 @@ static PackEnt *pk_find(uint64_t key) {  // (pk_lock)
 }
 
 static void pk_scan(void) {  // (pk_lock) records added since the last look (whole ones only: a write in progress waits)
+#ifdef _WIN32
+    struct _stat64 st;
+    if (_stat64(PACK_PATH, &st) != 0 || (uint64_t)st.st_size <= pk_scanned) return;
+    uint64_t size = (uint64_t)st.st_size;
+#else
+    struct stat st;
+    if (stat(PACK_PATH, &st) != 0 || (uint64_t)st.st_size <= pk_scanned) return;
+    uint64_t size = (uint64_t)st.st_size;
+#endif
     FILE *f = fopen(PACK_PATH, "rb");
     if (!f) return;
-    fseeko(f, 0, SEEK_END);
-    uint64_t size = (uint64_t)ftello(f), off = pk_scanned;
+    uint64_t off = pk_scanned;
+    if (fseeko(f, (off_t)off, SEEK_SET) != 0) { fclose(f); return; }
     PackRec r;
-    while (off + sizeof r <= size && fseeko(f, (off_t)off, SEEK_SET) == 0 && fread(&r, sizeof r, 1, f) == 1 &&
+    while (off + sizeof r <= size && fread(&r, sizeof r, 1, f) == 1 &&
            r.magic == 0x314B5053 /* SPK1 */ && r.packed && r.words && off + sizeof r + r.packed <= size) {
         pk_put(r.key, off + sizeof r, r.packed, r.words);
         off += sizeof r + r.packed;
+        if (fseeko(f, (off_t)r.packed, SEEK_CUR) != 0) break;
     }
     pk_scanned = off;
     fclose(f);
@@ -121,19 +183,59 @@ static PackEnt pk_lookup(uint64_t h) {
     return ent;
 }
 
+// Whether words are a whole SPIR-V module: its header, then instructions whose word counts add up to exactly the end.
+// (A damaged record - a crash or power loss while the pack was written - can decompress "fine" into other words: zstd
+// frames written before 2026-11-27 carry no checksum. Handed to the driver, those crashed it: NVIDIA at the game's
+// start, the Steam Deck's driver on a pipeline, #180. Refused here, the shader is made again: exec.c prog_modules.)
+static bool spirv_whole(const uint32_t *w, size_t n) {
+    if (n < 5 || w[0] != 0x07230203 || !w[3]) return false;
+    size_t i = 5;
+    while (i < n) {
+        uint32_t wc = w[i] >> 16;
+        if (!wc || wc > n - i) return false;
+        i += wc;
+    }
+    return i == n;
+}
+
 static uint32_t *pack_load(uint64_t h, size_t *nwords) {
     PackEnt ent = pk_lookup(h);
     if (!ent.key) return NULL;
-    void *z = malloc(ent.packed);
+    size_t raw_sz = sizeof(PackRec) + (size_t)ent.packed;
+    uint8_t *raw = malloc(raw_sz);
     uint32_t *d = malloc((size_t)ent.words * 4);
-    FILE *f = fopen(PACK_PATH, "rb");
-    bool ok = f && z && d && fseeko(f, (off_t)ent.off, SEEK_SET) == 0 && fread(z, 1, ent.packed, f) == ent.packed;
-    if (f) fclose(f);
-    if (ok) {
-        size_t got = ZSTD_decompress(d, (size_t)ent.words * 4, z, ent.packed);
-        ok = !ZSTD_isError(got) && got == (size_t)ent.words * 4 && d[0] == 0x07230203;
+    FILE *f = pk_in_get();
+    bool ok = f && raw && d && fseeko(f, (off_t)(ent.off - sizeof(PackRec)), SEEK_SET) == 0 &&
+              fread(raw, 1, raw_sz, f) == raw_sz;
+    if (f) {
+        if (ok) pk_in_put(f);
+        else fclose(f);  // don't pool a broken/EOF handle
     }
-    free(z);
+    if (ok) {
+        PackRec r;
+        memcpy(&r, raw, sizeof r);
+        const uint8_t *z = raw + sizeof(PackRec);
+        ok = r.check == pk_check(z, ent.packed);
+        if (ok) {
+            ZSTD_DCtx *dc = pk_dctx_get();
+            size_t got = dc ? ZSTD_decompressDCtx(dc, d, (size_t)ent.words * 4, z, ent.packed)
+                            : ZSTD_decompress(d, (size_t)ent.words * 4, z, ent.packed);
+            pk_dctx_put(dc);
+            ok = !ZSTD_isError(got) && got == (size_t)ent.words * 4 && spirv_whole(d, ent.words);
+        }
+    }
+    if (!ok) {
+        static int n;
+        if (n++ < 10) LOG("[shader] SPIR-V %016llx in %s is damaged: not used\n", (unsigned long long)h, PACK_PATH);
+        // (a damaged record: others may be damaged in ways no check here sees - the next start sets the pack aside and
+        // the shaders are prepared again: device.c vk_cache_crash_guard)
+        static _Atomic bool marked;
+        if (!atomic_exchange(&marked, true)) {
+            FILE *m = fopen(PACK_PATH ".damaged", "w");
+            if (m) { fputs("set aside at the next start\n", m); fclose(m); }
+        }
+    }
+    free(raw);
     if (!ok) { free(d); return NULL; }
     *nwords = ent.words;
     return d;
@@ -150,7 +252,7 @@ static uint32_t *legacy_load(uint64_t h, size_t *nwords) {  // (cache/spirv: one
     uint32_t *d = n > 20 && n % 4 == 0 ? malloc((size_t)n) : NULL;
     if (d && fread(d, 1, (size_t)n, f) != (size_t)n) { free(d); d = NULL; }
     fclose(f);
-    if (d && d[0] != 0x07230203) { free(d); d = NULL; }
+    if (d && !spirv_whole(d, (size_t)n / 4)) { free(d); d = NULL; }
     if (d) *nwords = (size_t)n / 4;
     return d;
 }
@@ -196,13 +298,22 @@ void vk_shader_cache_reset(void) {
     pk_scanned = 0;
     vk_spirv_cache_failed = false;
     pthread_mutex_unlock(&pk_lock);
+
+    pthread_mutex_lock(&pk_pool_lock);
+    while (pk_in_n > 0) fclose(pk_in_pool[--pk_in_n]);
+    pthread_mutex_unlock(&pk_pool_lock);
 }
 
 static void cache_store_at(uint64_t h, const uint32_t *spv, size_t nwords, int level) {
-    size_t cap = ZSTD_compressBound(nwords * 4);
+    size_t cap = ZSTD_compressBound(nwords * 4) + 16;  // (+ the frame checksum)
     uint8_t *buf = malloc(sizeof(PackRec) + cap);
     if (!buf) { vk_spirv_cache_failed = true; return; }
-    size_t packed = ZSTD_compress(buf + sizeof(PackRec), cap, spv, nwords * 4, level);
+    // (with the frame's checksum: a damaged record is then refused by ZSTD_decompress itself)
+    ZSTD_CCtx *cc = pk_cctx_get();
+    size_t packed = cc && !ZSTD_isError(ZSTD_CCtx_setParameter(cc, ZSTD_c_compressionLevel, level)) &&
+                    !ZSTD_isError(ZSTD_CCtx_setParameter(cc, ZSTD_c_checksumFlag, 1))
+                    ? ZSTD_compress2(cc, buf + sizeof(PackRec), cap, spv, nwords * 4) : (size_t)-1;
+    pk_cctx_put(cc);
     if (ZSTD_isError(packed)) { free(buf); vk_spirv_cache_failed = true; return; }
     PackRec r = {0x314B5053, (uint32_t)nwords, h, (uint32_t)packed, 0};
     r.check = pk_check(buf + sizeof(PackRec), packed);
@@ -645,11 +756,52 @@ static const char *builtin_src(const char *name, int *stage) {
     }
     if (!strcmp(name, "present.frag")) {
         *stage = STAGE_FRAGMENT;
+        // The picture into the window (exec.c present_colour fills the constants). Its values are sRGB-encoded: 0..1
+        // as the game's 8-bit window, or above 1 for highlights when HDR keeps them (the window texture in half
+        // floats, translate.c rt_kind 4). c.y: 0 = SDR bytes (as before), 1 = HDR10 (decoded, x UI brightness in nits,
+        // BT.709 -> BT.2020, PQ), 2 = as it is (an already presented window image drawn again). c.w = 1: decoded with
+        // gamma 2.2 (what an SDR display does with the game's sRGB values) instead of the sRGB curve. e.x = UI
+        // brightness (nits).
         return "#version 450\n"
                "layout(set = 0, binding = 0) uniform sampler2D t;\n"
+               "layout(push_constant) uniform P { layout(offset = 32) vec4 c; vec4 d; vec4 e; vec4 f; } pc;\n"
                "layout(location = 0) in vec2 uv;\n"
                "layout(location = 0) out vec4 o;\n"
-               "void main() { o = vec4(texture(t, uv).rgb, 1.0); }\n";
+               "vec3 dec(vec3 c) { return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), c)); }\n"
+               "vec3 enc(vec3 c) { return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), c)); }\n"
+               "vec3 pq(vec3 nits) {\n"
+               "  vec3 y = pow(clamp(nits / 10000.0, 0.0, 1.0), vec3(0.1593017578125));\n"
+               "  return pow((0.8359375 + 18.8515625 * y) / (1.0 + 18.6875 * y), vec3(78.84375));\n"
+               "}\n"
+               "void main() {\n"
+               "  vec4 s4 = texture(t, uv);\n"
+               "  if (pc.c.y > 1.5) { o = s4; return; }\n"
+               "  vec3 s = max(s4.rgb, vec3(0.0));\n"
+               "  if (pc.c.y < 0.5) { o = vec4(min(s, vec3(1.0)), 1.0); return; }\n"
+               "  vec3 l = pc.c.w > 0.5 ? mix(pow(s, vec3(2.2)), dec(s), step(vec3(1.0), s)) : dec(s);\n"
+               "  vec3 n = l * pc.e.x;\n"
+               "  n = mat3(0.6274040, 0.0690970, 0.0163916, 0.3292820, 0.9195400, 0.0880132, 0.0433136, 0.0113612, 0.8955950) * n;\n"
+               "  o = vec4(pq(n), 1.0);\n"
+               "}\n";
+    }
+    // HDR output: the menu and overlays (ImGui, drawn into an SDR image of their own: premultiplied sRGB colour, alpha
+    // = coverage) over the HDR10 window, at UI brightness (a.x, nits; b.x = 1: gamma 2.2), blended in PQ (device.c
+    // overlay_draw; the "flush" blend: out = src + window x src.a, so src = (PQ x coverage, 1 - coverage)).
+    if (!strcmp(name, "ui_hdr.frag")) {
+        *stage = STAGE_FRAGMENT;
+        return "#version 450\n"
+               "layout(binding=0) uniform sampler2D ui;\n"
+               "layout(push_constant) uniform P { vec4 a; vec4 b; } pc;\n"
+               "layout(location=0) out vec4 o;\n"
+               "vec3 dec(vec3 c) { return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), c)); }\n"
+               "void main() {\n"
+               "  vec4 u = texelFetch(ui, ivec2(gl_FragCoord.xy), 0);\n"
+               "  if (u.a <= 0.0) discard;\n"
+               "  vec3 n = (pc.b.x > 0.5 ? pow(clamp(u.rgb / u.a, 0.0, 1.0), vec3(2.2)) : dec(clamp(u.rgb / u.a, 0.0, 1.0))) * pc.a.x;\n"
+               "  n = mat3(0.6274040, 0.0690970, 0.0163916, 0.3292820, 0.9195400, 0.0880132, 0.0433136, 0.0113612, 0.8955950) * n;\n"
+               "  vec3 y = pow(clamp(n / 10000.0, 0.0, 1.0), vec3(0.1593017578125));\n"
+               "  o = vec4(pow((0.8359375 + 18.8515625 * y) / (1.0 + 18.6875 * y), vec3(78.84375)) * u.a, 1.0 - u.a);\n"
+               "}\n";
     }
     // ---- post passes before the present (Video tab "Anti-aliasing" / "Upscaler"): exec.c vk_present_draw.
     // Each draws a fullscreen triangle into an image the size of its output; push constants: two vec4.
@@ -803,22 +955,11 @@ static const char *builtin_src(const char *name, int *stage) {
                "layout(location=0) out vec4 o;\n"
                "vec3 dec(vec3 c) { return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), c)); }\n"
                "vec3 enc(vec3 c) { return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), c)); }\n"
-               // (pc.a.z > 0: the layer sharpened. The game's HUD textures are made for 720 lines and enlarged with bilinear
-               // filtering: on a larger picture their edges are pc.a.w pixels wide. An unsharp mask at that radius - 8 taps
-               // around the pixel - steepens them; the result is kept between the lowest and highest of the taps, so
-               // nothing overshoots: no halos, flat areas unchanged. Colour and alpha (what shows through) alike.)
-               "vec4 sharp(vec2 uv) {\n"
-               "  vec2 d = pc.a.xy * pc.a.w;\n"
-               "  vec4 e = texture(hud, uv), sum = vec4(0.0), mn = e, mx = e;\n"
-               "  const vec2 o[8] = vec2[8](vec2(1, 0), vec2(-1, 0), vec2(0, 1), vec2(0, -1), vec2(0.7071, 0.7071), vec2(-0.7071, 0.7071), vec2(0.7071, -0.7071), vec2(-0.7071, -0.7071));\n"
-               "  for (int i = 0; i < 8; i++) { vec4 t = texture(hud, uv + o[i] * d); sum += t; mn = min(mn, t); mx = max(mx, t); }\n"
-               "  return clamp(e + (e - sum / 8.0) * (pc.a.z * 3.0), mn, mx);\n"
-               "}\n"
                "void main() {\n"
                "  vec2 uv = gl_FragCoord.xy * pc.a.xy;\n"
-               "  vec4 h = pc.a.z > 0.0 ? sharp(uv) : texture(hud, uv);\n"
-               "  vec3 s = dec(clamp(texture(src, uv).rgb, 0.0, 1.0));\n"
-               "  o = vec4(enc(clamp(s * clamp(h.a, 0.0, 1.0) + h.rgb, 0.0, 1.0)), 1.0);\n"
+               "  vec4 h = texture(hud, uv);\n"
+               "  vec3 s = dec(max(texture(src, uv).rgb, vec3(0.0)));\n"  // (HDR: highlights above 1 stay)
+               "  o = vec4(enc(max(s * clamp(h.a, 0.0, 1.0) + h.rgb, vec3(0.0))), 1.0);\n"
                "}\n";
     }
     // AMD FidelityFX CAS (MIT), sharpening only. Soften the local extrema with the diagonals,
@@ -830,8 +971,7 @@ static const char *builtin_src(const char *name, int *stage) {
                "layout(push_constant) uniform P { vec4 a; vec4 b; } pc;\n"
                "layout(location=0) out vec4 o;\n"
                "vec3 sampleLinear(ivec2 p) {\n"
-               "  vec3 c = clamp(texelFetch(src, clamp(p, ivec2(0), textureSize(src,0)-1), 0).rgb, 0.0, 1.0);\n"
-               "  return c;\n"  // The final SDR signal is already display-referred, like the RCAS input.
+               "  return max(texelFetch(src, clamp(p, ivec2(0), textureSize(src,0)-1), 0).rgb, vec3(0.0));\n"
                "}\n"
                "void main() {\n"
                "  ivec2 p = ivec2(gl_FragCoord.xy);\n"
@@ -842,9 +982,10 @@ static const char *builtin_src(const char *name, int *stage) {
                "  vec3 lo=min(e,min(min(n,s),min(w,r))), hi=max(e,max(max(n,s),max(w,r)));\n"
                "  lo += min(lo,min(min(nw,ne),min(sw,se)));\n"
                "  hi += max(hi,max(max(nw,ne),max(sw,se)));\n"
-               "  vec3 amp=sqrt(clamp(min(lo,2.0-hi)/max(hi,vec3(1e-6)),0.0,1.0));\n"
+               "  float peak = max(1.0, max(max(hi.r, hi.g), hi.b) * 0.5);\n"  // (SDR: peak=1.0; HDR: preserves >1.0 highlights)
+               "  vec3 amp=sqrt(clamp(min(lo,2.0*peak-hi)/max(hi,vec3(1e-6)),0.0,1.0));\n"
                "  vec3 weight=-amp/mix(8.0,5.0,pc.a.x);\n"
-               "  vec3 sharp=clamp((e+weight*(n+s+w+r))/(1.0+4.0*weight),0.0,1.0);\n"
+               "  vec3 sharp=max((e+weight*(n+s+w+r))/(1.0+4.0*weight),vec3(0.0));\n"
                "  o=vec4(sharp,1);\n"
                "}\n";
     }
@@ -923,8 +1064,9 @@ static const char *builtin_src(const char *name, int *stage) {
                "  float rng = max(max(max(bL, dL), max(eL, fL)), hL) - min(min(min(bL, dL), min(eL, fL)), hL);\n"
                "  nz = 1.0 - 0.5 * clamp(abs(nz) / max(rng, 1.0 / 65536.0), 0.0, 1.0);\n"
                "  vec3 mn4 = min(min(b, d), min(f, h)), mx4 = max(max(b, d), max(f, h));\n"
+               "  vec3 mxPeak = max(vec3(1.0), max(mx4, e));\n"  // (SDR: 1.0; HDR: avoids negative hitMax on >1.0 highlights)
                "  vec3 hitMin = min(mn4, e) / max(4.0 * mx4, vec3(1.0 / 65536.0));\n"
-               "  vec3 hitMax = (1.0 - max(mx4, e)) / min(4.0 * mn4 - 4.0, vec3(-1.0 / 65536.0));\n"
+               "  vec3 hitMax = (mxPeak - max(mx4, e)) / min(4.0 * mn4 - 4.0 * mxPeak, vec3(-1.0 / 65536.0));\n"
                "  vec3 lobeRGB = max(-hitMin, hitMax);\n"
                "  float lobe = max(-(0.25 - 1.0 / 16.0), min(max(lobeRGB.r, max(lobeRGB.g, lobeRGB.b)), 0.0)) * pc.a.x * nz;\n"
                "  o = vec4((lobe * (b + d + f + h) + e) / (4.0 * lobe + 1.0), 1.0);\n"
