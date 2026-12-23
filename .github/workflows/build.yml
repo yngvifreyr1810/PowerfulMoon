@@ -86,7 +86,7 @@ jobs:
         run: tools/fetch_upscalers.sh
       - name: Native Windows runtime and fork feature tests
         run: |
-          make test-win-native test-nsz test-temporal-scale
+          make test-win-native test-nsz test-temporal-scale test-wide512
           $(make -s print-cc) -O2 -Wall -Wextra tools/test_motion_gate.c -lm -o build/test_motion_gate.exe
           build/test_motion_gate.exe
       - name: SMOO-Plus download and installer (make test-smoo-install, WinHTTP and tar.exe)

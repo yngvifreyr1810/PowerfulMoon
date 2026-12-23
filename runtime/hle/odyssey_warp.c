@@ -190,6 +190,20 @@ bool odyssey_scene_cadence_warming(void) {
     return g_scene_new || !start || renderer_present_count() + 1 - start < WARMUP_FRAMES;
 }
 
+// The same for stereo 3D (hle/odyssey_120.c odyssey_native_120_enabled), with a settling window of two frames instead
+// of two seconds: a new scene is flat until its second draw is allowed, and two seconds of a flat picture after every
+// door, pipe and load showed. What the hold protects - 1.4.1's scene setup, which faulted in
+// TextureDataEx::reset when an extra draw came before the scene's first tick - is over at the first control call:
+// with no window at all (ODYSSEY_STEREO_WARMUP=0), strict pairs from the frame after it passed the Sand Kingdom's
+// load, a shop, the Odyssey's cabin, and the flights to the Wooded (the fault's own case), Lake and Metro Kingdoms.
+// ODYSSEY_STEREO_WARMUP=<frames> (tests; 120: as the other modes).
+bool odyssey_scene_starting(void) {
+    static long frames = -1;
+    if (frames < 0) { const char *e = getenv("ODYSSEY_STEREO_WARMUP"); frames = e && *e && atol(e) >= 0 ? atol(e) : 2; }
+    uint64_t start = g_scene_start;
+    return g_scene_new || !start || renderer_present_count() + 1 - start < (uint64_t)frames;
+}
+
 // First save load only. A title screen can idle indefinitely before this window starts.
 int odyssey_first_scene_warmup(void) {
     uint64_t start = g_first_scene_start;
@@ -212,8 +226,88 @@ static void stage_scene_init(Cpu *c) {
 // (input.c ODYSSEY_INPUT_RECORD / _REPLAY) - the same at any frame rate and however long the loads took
 static _Atomic uint64_t g_stage_ticks;
 uint64_t odyssey_stage_ticks(void) { return atomic_load(&g_stage_ticks); }
+// The game's own FXAA (agl::pfx::FilterAA, its al::ViewRenderer::drawView pass): on in Snapshot Mode. With an
+// anti-aliasing of ours, DLSS, FSR 3 / 4 or XeSS it softened the picture first, for them to work on what was left: blurred
+// edges under SMAA (#124), jagged ones under DLSS (#243). GraphicsQualityController::update sets its switch (+0x560)
+// anew each frame, its strength (+0x798) nobody does, and at 0 the pass is left out. Way there, as alGraphicsFunction::
+// forceGraphicsQualityModeSnapShot takes it: scene +0x90, +0x38, the controller (+0xc0; 1.4.1 +0xc8), its system info
+// (+0x20), the filter (+0x2f8; 1.4.1 +0x308). With neither, the game's stays, as on the Switch. ODYSSEY_GAME_FXAA=1 / 0:
+// kept / left out always.
+static _Atomic uint64_t g_snapshot_seen;  // (when Snapshot Mode last had the scene: the quality controller's forced mode, +0xa4, is 3)
+bool odyssey_snapshot_mode(void) {
+    uint64_t t = atomic_load(&g_snapshot_seen);
+    return t && plat_now_ns() - t < 250000000ull;
+}
+static void game_fxaa(uint64_t scene) {
+    static int force = -2;
+    if (force == -2) { const char *e = getenv("ODYSSEY_GAME_FXAA"); force = e ? atoi(e) != 0 : -1; }
+    bool v141 = loader_main_is_v141();
+    const int way[5] = {0x90, 0x38, v141 ? 0xc8 : 0xc0, 0x20, v141 ? 0x308 : 0x2f8};
+    uint64_t p = scene;
+    for (int i = 0; i < 5; i++) {
+        p = *(uint64_t *)(uintptr_t)(p + way[i]);
+        if (p < GUEST_LO || p >= GUEST_HI || (p & 7)) return;
+        if (i == 2 && *(uint32_t *)(uintptr_t)(p + 0xa4) == 3) atomic_store(&g_snapshot_seen, plat_now_ns());
+    }
+    float *strength = (float *)(uintptr_t)(p + 0x798);
+    static uint64_t filter;
+    static float own;
+    if (filter != p) {
+        if (!(*strength > 0 && *strength <= 1)) return;  // (not what is expected there: left alone)
+        filter = p, own = *strength;
+    }
+    bool upscaled = false;
+#ifndef __APPLE__  // (the temporal upscalers: every Vulkan build)
+    extern bool vk_temporal_enabled(void);
+    upscaled = vk_temporal_enabled();
+#endif
+    bool keep = force >= 0 ? force : g_settings.antialias == AA_OFF && !upscaled;
+    if (*strength != (keep ? own : 0)) *strength = keep ? own : 0;
+    static int lg = -1, was = -1;
+    if (lg < 0) lg = getenv("ODYSSEY_LOG_FXAA") != NULL;
+    int on = *(uint8_t *)(uintptr_t)(p + 0x560);
+    if (lg && on != was) was = on, LOG("[fxaa] the game's filter %s, strength %g\n", on ? "on" : "off", *strength);
+}
+
+// ODYSSEY_TEST_UPSCALE_SEQ=<frame>,<frames each>,<method>,<method>,... (tests): from that frame on each method in turn, as
+// picked in the menu: off, dlss, fsr2, fsr3, fsr4, xess, smaa, fxaa. The log then says when the picture's HDR / grading
+// composite (exec.c glow_comp) starts or stops being drawn (#307: gone after some switches).
+static void upscale_seq(void) {
+    static const char *e;
+    static bool init;
+    if (!init) init = true, e = getenv("ODYSSEY_TEST_UPSCALE_SEQ");
+    if (!e || !*e) return;
+    extern uint64_t g_comp_variant_frame;  // (nvn/vulkan/exec.c)
+    uint64_t now = renderer_present_count();
+    static int was = -1, had = -1;
+    int has = now - g_comp_variant_frame < 6 || g_comp_variant_frame > now;
+    if (has != had) LOG("[comp] frame %llu: the composite's HDR / grading version %s\n", (unsigned long long)now, has ? "drawn" : "NOT drawn"), had = has;
+    uint64_t at = strtoull(e, NULL, 10);
+    const char *p = strchr(e, ',');
+    uint64_t each = p ? strtoull(p + 1, NULL, 10) : 0;
+    p = p ? strchr(p + 1, ',') : NULL;
+    if (!p || !each || now < at) return;
+    int k = (int)((now - at) / each);
+    for (int i = 0; i < k && p; i++) p = strchr(p + 1, ',');
+    if (!p || k == was) return;
+    was = k, p++;
+    static const struct { const char *name; int backend, aa; } M[] = {
+        {"off", -1, AA_OFF}, {"smaa", -1, AA_SMAA}, {"fxaa", -1, AA_FXAA}, {"dlss", TEMPORAL_DLSS, AA_OFF}, {"fsr2", TEMPORAL_FSR2, AA_OFF},
+        {"fsr3", TEMPORAL_FSR3, AA_OFF}, {"fsr4", TEMPORAL_FSR4, AA_OFF}, {"xess", TEMPORAL_XESS, AA_OFF}};
+    size_t n = strcspn(p, ",");
+    for (size_t i = 0; i < sizeof M / sizeof *M; i++)
+        if (strlen(M[i].name) == n && !strncmp(M[i].name, p, n)) {
+            g_settings.antialias = M[i].aa;
+            g_settings.temporal_off = M[i].backend < 0;
+            if (M[i].backend >= 0) g_settings.temporal_backend = M[i].backend;
+            LOG("[comp] frame %llu: upscaling %s\n", (unsigned long long)now, M[i].name);
+        }
+}
+
 static void stage_scene_control(Cpu *c) {
+    upscale_seq();
     atomic_fetch_add(&g_stage_ticks, 1);
+    { extern void odyssey_far_anim_apply(void); odyssey_far_anim_apply(); }
     uint64_t now = renderer_present_count() + 1;
     if (g_scene_new) {
         if (!g_first_scene_start) g_first_scene_start = now;
@@ -241,6 +335,19 @@ static void stage_scene_control(Cpu *c) {
         }
     }
     g_last_control = now;
+    if (now - g_scene_start > 60) {
+        extern void odyssey_coop_scene(Cpu *c, uint64_t scene, uint64_t holder);
+        odyssey_coop_scene(c, c->x[0], *(uint64_t *)(uintptr_t)(c->x[0] + STAGE_SCENE_HOLDER));
+        game_fxaa(c->x[0]);
+    }
+    {
+        extern void odyssey_hints_frame(Cpu *c, uint64_t holder, bool fresh);  // runtime/hle/odyssey_hints.c
+        static uint64_t seen;
+        extern void odyssey_achievements_frame(Cpu *c, uint64_t holder, bool fresh);  // runtime/hle/odyssey_achievements.c
+        odyssey_hints_frame(c, *(uint64_t *)(uintptr_t)(c->x[0] + STAGE_SCENE_HOLDER), seen != g_scene_start);
+        odyssey_achievements_frame(c, *(uint64_t *)(uintptr_t)(c->x[0] + STAGE_SCENE_HOLDER), seen != g_scene_start);
+        seen = g_scene_start;
+    }
     if (g_complete_at && now >= g_complete_at && now - g_scene_start > 60) {  // (a scene well under way)
         g_complete_at = 0;
         complete_save(c, c->x[0]);
@@ -549,12 +656,14 @@ static void boss_end_boot(void) {
 void odyssey_boot(void) {
     boss_end_boot();
     discord_start();  // (the game's own process: not the one that re-executes itself for its address layout)
+    { extern void odyssey_achievements_boot(void); odyssey_achievements_boot(); }  // (RecompLauncher's achievements)
     linread_boot();
     { extern void odyssey_pointer_boot(void); odyssey_pointer_boot(); }
     { extern void odyssey_options_boot(void); odyssey_options_boot(); }
     { extern void odyssey_font_boot(void); odyssey_font_boot(); }
     { extern void smoo_heap_boot(void); smoo_heap_boot(); }
     trace_calls_boot();
+    { extern void odyssey_demo_test_boot(void); odyssey_demo_test_boot(); }
     const char *e = getenv("ODYSSEY_WARP");
     // ("none": no warp - the Deck bench's WARP=none, which was taken as a stage named "none": the game then crashed
     // looking for noneMap.byml right after Continue, 2026-11-17)

@@ -23,6 +23,9 @@ static atomic_int family;
 static atomic_uint_fast64_t buttons, presses;
 static atomic_int axes[4];
 static atomic_uint generation;
+static atomic_bool shake, joycons;
+bool input_cappy_pair(void) { return atomic_load(&joycons); }
+bool input_cappy_shake(void) { return atomic_load(&shake); }
 static _Thread_local uint64_t tick_buttons;
 static _Thread_local bool tick_active;
 static _Thread_local unsigned tick_generation;
@@ -127,14 +130,22 @@ int input_cappy_family(void) {
     return forced < 0 ? atomic_load(&family) : forced;
 }
 static void request(uint32_t id) { atomic_store(&requested, id); atomic_store(&request_pending, true); }
+static atomic_bool one_wanted;
 void input_cappy_assign(uint32_t id) {
+    atomic_store(&one_wanted, !id);
     atomic_store(&picked, true);
     atomic_store(&auto_given, false);
     request(id);
 }
 void input_cappy_two_players(bool two) {  // (the game's thread; asked every frame while Cappy has no controller)
-    if (!two) { atomic_store(&auto_wanted, false); atomic_store(&auto_release, true); }
+    if (!two) { atomic_store(&auto_wanted, false); atomic_store(&auto_release, true); }  // (the pause menu's One Player)
     else if (!atomic_load(&picked) && !atomic_load(&assigned)) atomic_store(&auto_wanted, true);
+}
+
+int input_cappy_players_wanted(void) {
+    if (atomic_load(&request_pending) || atomic_load(&auto_release)) return 0;
+    if (atomic_load(&connected)) return 2;
+    return atomic_exchange(&one_wanted, false) ? 1 : 0;
 }
 
 static void clear_sample(void) {
@@ -142,12 +153,14 @@ static void clear_sample(void) {
     atomic_store(&buttons, 0);
     atomic_store(&presses, 0);
     atomic_store(&rumble_pending, false);
+    atomic_store(&shake, false);
     for (int i = 0; i < 4; i++) atomic_store(&axes[i], 0);
 }
 
 static void disconnect(void) {
     atomic_store(&connected, 0);
     clear_sample();
+    if (cappy) input_cappy_motion(NULL);
     if (cappy) { SDL_RumbleGamepad(cappy, 0, 0, 0); SDL_CloseGamepad(cappy); cappy = NULL; }
     input_cappy_style_changed();
 }
@@ -164,7 +177,9 @@ static void connect_pad(SDL_JoystickID id) {
     snprintf(reconnect_serial, sizeof reconnect_serial, "%s", serial ? serial : "");
     reconnect = true;
     atomic_store(&assigned, true);
+    atomic_store(&joycons, SDL_GetGamepadType(p) == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_PAIR);
     atomic_store(&connected, id);
+    input_cappy_motion(p);
     SDL_SetGamepadPlayerIndex(p, 1);
     LOG("[cappy] controller assigned: %s (SDL %u)\n", SDL_GetGamepadName(p), id);
     input_cappy_style_changed();
@@ -180,6 +195,11 @@ static void read_pad(void) {
     uint64_t b = 0;
     for (int i = 0; i < BIND_PAD_COUNT; i++)
         if (g_bind_pad[i] >= 0 && g_bind_pad[i] < PADB_HOST_COUNT && (host >> g_bind_pad[i] & 1)) b |= 1ull << i;
+    // (the Shake button of Controls is Cappy's too: his controller shaken, not the button it is bound to)
+    int sh = g_settings.motion_shake_pad;
+    bool shaking = sh >= 0 && sh < PADB_HOST_COUNT && (host >> sh & 1);
+    atomic_store(&shake, shaking);
+    for (int i = 0; shaking && i < BIND_PAD_COUNT; i++) if (g_bind_pad[i] == sh) b &= ~(1ull << i);
     uint64_t before = atomic_exchange(&buttons, b);
     if (odyssey_native_120_enabled()) atomic_fetch_or(&presses, b & ~before);
     for (int pair = 0; pair < 2; pair++) {
@@ -206,7 +226,10 @@ bool input_cappy_waits_for(uint32_t id) { return id && !cappy && reconnect && re
 
 void input_cappy_service(uint32_t primary) {
     test_frame();
-    if (atomic_exchange(&auto_release, false) && atomic_exchange(&auto_given, false)) request(0);
+    // (one player again, chosen in the game: Cappy's controller is Mario's again, whoever had given it. Not an unplugged
+    // one: the game goes on alone, and its return makes two again)
+    if (atomic_exchange(&auto_release, false) && (atomic_exchange(&auto_given, false) || atomic_load(&connected)))
+        atomic_store(&picked, false), request(0);
     if (atomic_exchange(&auto_wanted, false) && !atomic_load(&picked) && !atomic_load(&assigned)) {
         uint32_t id = input_pick_cappy_pad();
         if (id) {

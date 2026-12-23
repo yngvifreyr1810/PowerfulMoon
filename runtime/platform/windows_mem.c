@@ -219,8 +219,18 @@ bool plat_reserve_guest(uint64_t lo, uint64_t hi) {
     return true;
 }
 
-// (Windows: one reservation from the code mod's rtld slot to the window's end, as it always was: nothing extra here)
-bool plat_reserve_guest_space(uint64_t lo, uint64_t hi) { return plat_reserve_guest(lo, hi); }
+// One reservation from the code mod's rtld slot to the window's end, and the range Extended memory grows into held as a
+// second one until plat_extend_guest: Windows places heaps, stacks and drivers' buffers at random in the first
+// terabyte, and by the time the settings are read one was sometimes there - the memory didn't grow that start and a
+// texture pack crashed the game (#279, #295). Taken already this early: another layout, a few times at most.
+#define GROW_HI 0x7450000000ull  // rt.h GUEST_HI_EXTENDED (rt.h needs the generated code, which the test build lacks)
+static bool g_hold;
+bool plat_reserve_guest_space(uint64_t lo, uint64_t hi) {
+    if (!plat_reserve_guest(lo, hi)) return false;
+    g_hold = VirtualAlloc((void *)(uintptr_t)hi, GROW_HI - hi, MEM_RESERVE, PAGE_NOACCESS) == (void *)(uintptr_t)hi;
+    const char *tries = getenv("ODYSSEY_REEXEC");
+    return g_hold || (tries && atoi(tries) >= 5);
+}
 
 // The window [lo, hi) as reserved: plain (write tracking or not) or placeholders, as plat_reserve_guest made it
 static bool reserve_window(uint64_t lo, uint64_t hi) {
@@ -236,6 +246,7 @@ static bool reserve_window(uint64_t lo, uint64_t hi) {
 // a decommit has to stay inside one, so a second reservation next to it won't do. Only while nothing is in the window
 // (it is still exactly the reservation made at start-up) and the range above it is free.
 bool plat_extend_guest(uint64_t lo, uint64_t hi, uint64_t new_hi) {
+    if (g_hold) VirtualFree((void *)(uintptr_t)hi, 0, MEM_RELEASE), g_hold = false;
     if (new_hi <= hi) return true;
     if (lo != g_lo || hi != g_hi) return false;
     MEMORY_BASIC_INFORMATION mi;

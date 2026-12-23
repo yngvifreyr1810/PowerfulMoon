@@ -261,6 +261,18 @@ static uint32_t *cache_load(uint64_t h, size_t *nwords) {
     uint32_t *d = pack_load(h, nwords);
     if (!d) d = legacy_load(h, nwords);
     if (!d) d = pack_load(h, nwords);  // (moved into the pack meanwhile: vk_shader_cache_migrate stores, then deletes)
+    // SPIR-V made for Vulkan 1.3 (version 1.6) on a card without 1.3: not used, made again for 1.2 (1.5). The key is the
+    // GLSL's alone, so a start on another card of the same PC - llvmpipe's Vulkan 1.4 - left 1.6 modules that NVIDIA's
+    // 470 driver crashed on in vkCreateGraphicsPipelines (signal 11 at 0x10, #326). The module made again goes to the end
+    // of the pack under the same key: from the next start on it is the one found.
+    if (d && !g_vk.vk13 && d[1] > 0x00010500u) {
+        static _Atomic int nlog;
+        if (atomic_fetch_add(&nlog, 1) == 0)
+            LOG("[shader] saved SPIR-V %u.%u made for Vulkan 1.3 (another card of this PC): made again for this card's Vulkan 1.2\n",
+                (unsigned)(d[1] >> 16 & 0xff), (unsigned)(d[1] >> 8 & 0xff));
+        free(d);
+        d = NULL;
+    }
     return d;
 }
 
@@ -605,6 +617,12 @@ uint32_t *vk_glsl_to_spirv(const char *src, int stage, const char *name, size_t 
 __thread uint64_t vk_spirv_last_key;
 uint32_t *vk_spirv_by_key(uint64_t key, size_t *nwords) { return cache_load(key, nwords); }
 bool vk_spirv_has_key(uint64_t key) {
+    if (!g_vk.vk13) {  // (a Vulkan 1.2 card: only a module it can take counts - see cache_load)
+        size_t n;
+        uint32_t *d = cache_load(key, &n);
+        free(d);
+        return d != NULL;
+    }
     if (pk_lookup(key).key) return true;
     char path[64];
     snprintf(path, sizeof path, "cache/spirv/%016llx.spv", (unsigned long long)key);
@@ -632,9 +650,15 @@ static uint32_t *vk_glsl_to_spirv_(const char *src, int stage, const char *name,
     static __thread shaderc_compiler_t comp;
     if (!comp) comp = shaderc_compiler_initialize();
     shaderc_compile_options_t o = shaderc_compile_options_initialize();
-    shaderc_compile_options_set_target_env(o, shaderc_target_env_vulkan, shaderc_env_version_vulkan_1_3);
-    shaderc_compile_options_set_optimization_level(o, getenv("ODYSSEY_VK_OPT") ? shaderc_optimization_level_performance
-                                                                                  : shaderc_optimization_level_zero);
+    shaderc_compile_options_set_target_env(o, shaderc_target_env_vulkan,
+                                           g_vk.vk13 ? shaderc_env_version_vulkan_1_3 : shaderc_env_version_vulkan_1_2);
+    // -O0 in the offline preparation too. Measured with -O there (780M, 1.4.1, 2026-12-13): 55 minutes instead of 5 and
+    // 127 GB of memory for the first 31 programs; then the main scene pass took 13 ms instead of 4.5, 35 ms at a
+    // kingdom's arrival, where 2 of 6 runs lost the GPU - and no pass got faster
+    static int opt = -1;
+    if (opt < 0) { const char *e = getenv("ODYSSEY_VK_OPT"); opt = e && atoi(e) != 0; }
+    shaderc_compile_options_set_optimization_level(o, opt ? shaderc_optimization_level_performance
+                                                          : shaderc_optimization_level_zero);
     shaderc_compilation_result_t r = shaderc_compile_into_spv(comp, src, strlen(src), kind_of(stage), name, "main", o);
     shaderc_compile_options_release(o);
     if (shaderc_result_get_compilation_status(r) != shaderc_compilation_status_success) {

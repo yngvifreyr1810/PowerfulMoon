@@ -1,5 +1,7 @@
 // Two-pane settings pages (see option_rows.h): rows on the left, the selected / hovered row's description on the right.
 #include <set>
+#include <functional>
+#include <vector>
 #include <ctype.h>
 #include <math.h>
 #include <stdio.h>
@@ -11,9 +13,11 @@
 
 #include "option_rows.h"
 #include "option_notes.h"
+#include "game_page.h"  // (feed_*: the rows as data for the game's own lists)
 #include "../rt.h"  // (LOG)
 #include "../settings.h"  // (reduce_motion)
 #include "i18n.h"
+#include "game_cursor.h"  // (k_cap_outline)
 #include "osk.h"
 #include "theme.h"
 #include "ui_anim.h"
@@ -79,11 +83,7 @@ void opt_native_section(const char *title) {  // (a grey bar across the column, 
 // The game's cursor cap (#130: the game's Options cursor next to PC Settings' did not look the same): its outline,
 // traced from the game's own at 1280 x 720 (53 x 28 pixels), pure red over a soft shadow; it rocks a little, as the
 // game's does. x, y: 0..1 of its box, y down.
-static const float k_cap_outline[][2] = {
-    {0.000f, 0.536f}, {0.019f, 0.464f}, {0.057f, 0.429f}, {0.151f, 0.429f}, {0.170f, 0.464f}, {0.321f, 0.214f},
-    {0.453f, 0.071f}, {0.560f, 0.020f}, {0.660f, 0.000f}, {0.755f, 0.071f}, {0.792f, 0.143f}, {0.830f, 0.571f},
-    {0.887f, 0.571f}, {0.981f, 0.643f}, {1.000f, 0.714f}, {0.887f, 0.857f}, {0.623f, 0.960f}, {0.400f, 0.964f},
-    {0.170f, 0.964f}, {0.094f, 0.929f}, {0.038f, 0.821f}, {0.019f, 0.714f}};
+// (k_cap_outline: game_cursor.mm, the mouse pointer has the cap too)
 static void game_cap(ImDrawList *dl, ImVec2 c, float h, float tilt) {
     float w = h * 53.0f / 28.0f, cs = cosf(tilt), sn = sinf(tilt);
     const int n = sizeof k_cap_outline / sizeof *k_cap_outline;
@@ -164,6 +164,7 @@ static int g_down_frame = -10;
 static bool g_last_row_focused;
 static ImGuiID g_row_focus_id;    // (row) the row with the cursor  // (row) the row drawn last has the cursor: after a page's rows, its last one
 void opt_begin(const char *id, float scale) {
+    if (feed_on()) { g_next_disabled = g_next_restart = g_next_dropdown = false, g_row_note.clear(); return; }
     g_scale = scale;
     g_take_first = g_focus_req;
     g_focus_req = false;
@@ -203,6 +204,7 @@ void opt_begin(const char *id, float scale) {
 }
 
 void opt_section(const char *title) {
+    if (feed_on()) { feed_heading(title); return; }
     if (g_filter[0]) return;  // hide section headers during active search filtering
     if (g_only) { opt_native_section(title); return; }  // (the game's page: its grey bar)
     std::string n = tr(title);  // (as written, centred between two hairlines)
@@ -217,11 +219,46 @@ void opt_section(const char *title) {
     ImGui::Dummy(ImVec2(w, fs * 1.15f));
 }
 
+// (a fed page, game_page.h) the flags set for the next row, used up by it
+static bool fed_values(const char *label, const char *const *names, int n, int cur, int def, bool loop, int *pick) {
+    bool off = g_next_disabled, restart = g_next_restart;
+    g_next_disabled = g_next_restart = g_next_dropdown = false;
+    g_row_note.clear();
+    return feed_values(label, names, n, cur, def, loop, off, restart, pick);
+}
+// a slider's values, one by one (the value set outside its steps is shown as it is, in its nearest one's place)
+static bool fed_steps(const char *label, double *v, double lo, double hi, double step, double def, const char *lo_name,
+                      const std::function<std::string(double)> &text) {
+    int n = (int)floor((hi - lo) / step + 1.5), pick = 0;
+    auto at = [&](double x) { int i = (int)lround((x - lo) / step); return i < 0 ? 0 : i >= n ? n - 1 : i; };
+    int cur = at(*v);
+    std::vector<std::string> s(n);
+    std::vector<const char *> p(n);
+    for (int i = 0; i < n; i++) {
+        s[i] = i == cur && fabs(lo + i * step - *v) > step * 0.01 ? text(*v) : i == 0 && lo_name ? lo_name : text(lo + i * step);
+        p[i] = s[i].c_str();
+    }
+    if (!fed_values(label, p.data(), n, cur, at(def), false, &pick)) return false;
+    *v = lo + pick * step;
+    return true;
+}
+static std::string fmt_int(const char *fmt, double v) {
+    char b[64];
+    snprintf(b, sizeof b, fmt, (int)lround(v));
+    return b;
+}
+
 // One row: draws it, handles A / click and left / right while selected. Returns 2 (A / click), -1 / +1 (left / right) or 0.
 // arrows: ◀ value ▶ (a choice of several, or a stepper): left / right step it, and the arrows click too
 // Look (theme.h): a flat dark row, the label as written; selected / hovered: lighter, with a red bar on its left.
 static int row(const char *label_en, const std::string &value_en, bool changed, const char *desc_en, bool upper = false,
                bool arrows = false, bool repeat = false) {
+    if (feed_on()) {  // (an action; the rows with values: fed_values)
+        bool off = g_next_disabled;
+        g_next_disabled = g_next_restart = false;
+        g_row_note.clear(), g_row_toggle = -1, g_row_slider = -1, g_row_chevron = false;
+        return feed_action(label_en, value_en.c_str(), off) ? 2 : 0;
+    }
     // Active search filter: skip non-matching rows cleanly while consuming single-row flags.
     if (g_filter[0]) {
         const char *l_tr = tr(label_en);
@@ -529,6 +566,13 @@ static int row(const char *label_en, const std::string &value_en, bool changed, 
 }
 
 bool opt_toggle(const char *label, bool *v, bool def, const char *desc) {
+    if (feed_on()) {
+        static const char *const names[2] = {"On", "Off"};
+        int pick;
+        if (!fed_values(label, names, 2, *v ? 0 : 1, def ? 0 : 1, true, &pick)) return false;
+        *v = pick == 0;
+        return true;
+    }
     g_row_toggle = *v ? 1 : 0;  // (drawn as an On | Off switch)
     if (!row(label, *v ? "On" : "Off", *v != def, desc)) return false;  // (any step flips it)
     *v = !*v;
@@ -610,6 +654,7 @@ static bool seg_fits(const char *const *names) {
 // (owner 2026-11-23: no left / right rows - two choices are a switch like On | Off, more are a dropdown)
 bool opt_choice(const char *label, int *v, const char *const *names, int n, int def, const char *desc, bool wrap) {
     int cur = *v >= 0 && *v < n ? *v : 0;
+    if (feed_on()) return fed_values(label, names, n, cur, def, wrap, v);
     bool want_dd = g_next_dropdown;
     g_next_dropdown = false;
     if (n == 2 && !want_dd && seg_fits(names)) {  // (a switch: a click on the other half, A, left / right choose the other)
@@ -644,6 +689,20 @@ bool opt_choice(const char *label, int *v, const char *const *names, int n, int 
 // saved earlier that isn't available here stays selectable away from (the row isn't disabled).
 bool opt_choice_avail(const char *label, int *v, const char *const *names, int n, int def, const char *desc, const bool *avail) {
     int cur = *v >= 0 && *v < n ? *v : 0;
+    if (feed_on()) {  // (only those it can use, and the one set)
+        std::vector<const char *> p;
+        std::vector<int> at;
+        int c = 0, d = 0, pick;
+        for (int i = 0; i < n; i++) {
+            if (!avail[i] && i != cur) continue;
+            if (i == cur) c = (int)at.size();
+            if (i == def) d = (int)at.size();
+            p.push_back(names[i]), at.push_back(i);
+        }
+        if (!fed_values(label, p.data(), (int)p.size(), c, d, true, &pick)) return false;
+        *v = at[pick];
+        return true;
+    }
     std::string d = desc ? tr(desc) : "";
     std::string missing;
     for (int i = 0; i < n; i++)
@@ -682,6 +741,16 @@ bool opt_choice_avail(const char *label, int *v, const char *const *names, int n
 }
 
 bool opt_slider(const char *label, float *v, float lo, float hi, float step, float def, const char *fmt, const char *desc) {
+    if (feed_on()) {
+        double d = *v;
+        if (!fed_steps(label, &d, lo, hi, step, def, NULL, [&](double x) {
+                char b[64];
+                snprintf(b, sizeof b, fmt, x);
+                return std::string(b);
+            })) return false;
+        *v = (float)d;
+        return true;
+    }
     // Mouse drags the track, left / right step, Y / right-click resets to default (A / Enter does NOT wipe the value).
     char buf[32];
     snprintf(buf, sizeof buf, fmt, *v);
@@ -699,6 +768,12 @@ bool opt_slider(const char *label, float *v, float lo, float hi, float step, flo
 
 bool opt_int(const char *label, int *v, int lo, int hi, int step, int def, const char *fmt, const char *desc,
              const char *lo_name) {
+    if (feed_on()) {
+        double d = *v;
+        if (!fed_steps(label, &d, lo, hi, step, def, lo_name, [&](double x) { return fmt_int(fmt, x); })) return false;
+        *v = (int)lround(d);
+        return true;
+    }
     // Mouse drags the track, left / right step, Y / right-click resets to default.
     char buf[48];
     if (lo_name && *v == lo) snprintf(buf, sizeof buf, "%s", lo_name);
@@ -716,6 +791,7 @@ bool opt_int(const char *label, int *v, int lo, int hi, int step, int def, const
 }
 
 bool opt_int_slider(const char *label, int *v, int lo, int hi, int step, int def, const char *fmt, const char *desc) {
+    if (feed_on()) return opt_int(label, v, lo, hi, step, def, fmt, desc, NULL);
     char buf[48];
     snprintf(buf, sizeof buf, fmt, *v);
     g_row_slider = hi > lo ? (float)(*v - lo) / (float)(hi - lo) : 0;
@@ -740,6 +816,7 @@ bool opt_button(const char *label, const char *desc) { return row(label, "", fal
 bool opt_radio(const char *label, bool selected, const char *desc) {
     bool off = g_next_disabled;
     bool chosen = row(label, "", false, desc) == 2;
+    if (feed_on()) return chosen && !selected;
     ImVec2 a = g_row_min, b = g_row_max;  // (the row, not the gap under it)
     float r = ImGui::GetFontSize() * 0.32f, cx = b.x - 16 * g_scale - r, cy = (a.y + b.y) * 0.5f;
     ImDrawList *dl = ImGui::GetWindowDrawList();
@@ -754,9 +831,13 @@ bool opt_action(const char *label, const char *value, const char *desc, bool upp
 }
 
 static ImGuiID g_text_editing;  // the text row turned into a field (one at a time)
-bool opt_text_editing(const char *label) { return g_text_editing && g_text_editing == ImGui::GetID(label); }
+bool opt_text_editing(const char *label) { return !feed_on() && g_text_editing && g_text_editing == ImGui::GetID(label); }
 
 bool opt_text(const char *label, char *buf, size_t cap, const char *hint, const char *desc) {
+    if (feed_on()) {  // (typed on the menu's own page, over the game)
+        if (row(label, buf[0] ? buf : (hint ? hint : ""), false, desc) == 2) game_page_open_menu();
+        return false;
+    }
     ImGuiID &editing = g_text_editing;
     static int focus;        // frames left to give it the keyboard focus
     ImGuiID id = ImGui::GetID(label);
@@ -775,6 +856,7 @@ bool opt_text(const char *label, char *buf, size_t cap, const char *hint, const 
 }
 
 void opt_end(void) {
+    if (feed_on()) return;
     // Down never leaves the page. With nothing below the cursor, ImGui's navigation took the nearest item in any
     // direction - the first category tab - and held Down at the end of Performance switched to Display (owner's
     // recording, 2026-11-22). That was stopped on the page's last row, which on Controls (rows, then the binding grids)

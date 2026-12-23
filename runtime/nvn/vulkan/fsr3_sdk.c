@@ -288,6 +288,10 @@ VkResult vk_fg_acquire(VkSwapchainKHR sc, VkSemaphore sem, uint32_t *image) {
     return fg.fn.pOutAcquireNextImageKHR(g_vk.dev, sc, UINT64_MAX, sem, VK_NULL_HANDLE, image);
 }
 
+void vk_fg_set_hdr_metadata(VkSwapchainKHR sc, const VkHdrMetadataEXT *meta) {
+    if (fg.fn.pOutSetHdrMetadataEXT) fg.fn.pOutSetHdrMetadataEXT(g_vk.dev, 1, &sc, meta);
+}
+
 static ffxReturnCode_t fg_generate(ffxDispatchDescFrameGeneration *p, void *user) {
     (void)user;
     return fg.fg_ctx ? fsr.dispatch(&fg.fg_ctx, &p->header) : FFX_API_RETURN_ERROR;

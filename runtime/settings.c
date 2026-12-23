@@ -43,7 +43,9 @@ const char *settings_current_file(void) { return settings_file(); }
 
 Settings g_settings = {
     .window_mode = BORDERLESS,  // (owner 2026-11-16: the first-start defaults, the same on Windows, Linux and the Steam Deck)
+    .stereo_depth = 1.5f, .stereo_auto_converge = true, .stereo_converge_scale = 100, .stereo_convergence = 1000,  // (3D off: stereo_mode 0)
     .volume = 1.0f,
+    .volume_music = 100, .volume_sfx = 100,
     .reverb = true,
     .movie_audio = true,
     .discord_presence = false,  // (off until the player turns it on - owner 2026-11-17)
@@ -84,10 +86,13 @@ Settings g_settings = {
     .walk_pad = -1, .walk_key = 225, .walk_speed = 30,  // (SDL_SCANCODE_LSHIFT: as emulators do; settings_load drops it if the player's own keys use it)
     .mouse_camera = true,
     .mouse_menus = true,
+    .game_cursor = true,
     .fov = 100,
     // First start (owner, 2026-11-16): the Switch's docked setup (console_mode docked), its dynamic resolution off
     // (always the full resolution) and VSync off (owner 2026-11-20, after a day of Fast: Off again for new players).
     .game_dynres = false,
+    .far_anim = 0,
+    .tutorial_videos = true,
     .vsync = VSYNC_OFF,
     .res_mode = RES_DISPLAY,  // (100%: the display's resolution - owner 2026-11-20)
     .memory = MEMORY_NORMAL,  // (owner 2026-11-20; Auto picked Low under 12 GB of RAM)
@@ -107,6 +112,7 @@ Settings g_settings = {
     .grade_bloom = 50,
     .mouse_sensitivity = 100,
     .mouse_sensitivity_y = 100,
+    .snapshot_camera = 100,
     .stick_camera_x = 100, .stick_camera_y = 100,
     .sherm_aim_x = 100, .sherm_aim_y = 100,
     .aniso = ANISO_GAME,  // (the game's own level, as on the Switch - owner 2026-11-16: the defaults look as the original)
@@ -152,12 +158,13 @@ static void settings_steam_deck(void) {
 // instead of after a crash - integrated graphics: internal resolution 50% of Docked rendering with the game's dynamic
 // resolution (the "Apply low-end PC preset" button's picture part); under 12 GB of RAM: Memory use Low; both:
 // Low GPU memory mode too (#99, #120: "Out of graphics memory" a few seconds in). Not the Steam Deck (its own, above)
-// nor a Mac. The start page says what was chosen (settings_low_end_note). ODYSSEY_LOW_END=igpu / ram / both / 0
-// stands in for the PC's own for tests.
+// nor a Mac. The start page says what was chosen (settings_low_end_note). ODYSSEY_LOW_END=igpu / gpu / ram / both / 0
+// stands in for the PC's own for tests (gpu: a weak discrete card).
 static char g_low_end_note[400];
 const char *settings_low_end_note(void) { return g_low_end_note; }
 #ifndef __APPLE__
 int vk_first_start_gpu_type(void);  // (nvn/vulkan/device.c: the type of the card the renderer will pick, -1 none)
+unsigned long long vk_first_start_gpu_vram_mb(void);  // (its device-local memory in MB)
 #endif
 static void settings_low_end(bool note) {
 #ifdef __APPLE__
@@ -166,23 +173,33 @@ static void settings_low_end(bool note) {
     if (plat_is_steam_deck()) return;
     const char *e = getenv("ODYSSEY_LOW_END");
     uint64_t ram = plat_total_ram();
-    bool igpu, low_ram;
+    bool igpu, weak = false, low_ram;
     if (e && *e) {
         igpu = !strcmp(e, "igpu") || !strcmp(e, "both");
+        weak = !strcmp(e, "gpu") || !strcmp(e, "weak") || !strcmp(e, "both");
         low_ram = !strcmp(e, "ram") || !strcmp(e, "both");
     } else {
         low_ram = ram && ram < (12ull << 30);
-        igpu = vk_first_start_gpu_type() == 1;  // (VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU)
+        int gt = vk_first_start_gpu_type();
+        igpu = gt == 1;  // (VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU)
+        // (a weak discrete card too: e.g. the 2 GB GeForce MX110 reports only ~1.6 GB, and at the full resolution it
+        // ran the first Cap Kingdom visit at 15-25 FPS; player log 218529. 3 GB cards stay at the normal settings.)
+        if (!igpu && gt == 2) {
+            unsigned long long mb = vk_first_start_gpu_vram_mb();
+            weak = mb > 0 && mb <= 2560;
+        }
     }
-    if (!igpu && !low_ram) return;
+    bool light = igpu || weak;
+    if (!light && !low_ram) return;
     char what[200] = "";
     // (Docked at 50% rather than Handheld at 75%, 2026-12-11: Handheld's scene is 640x720 whatever the resolution
     // setting - smeared sideways in a wide window - and its 16:9 targets at 75% cost more. Radeon 780M, GPU busy:
     // Metro 10.6 vs 12.6 ms, Sand 9.9 vs 12.8 at 1080p; 60 FPS in every kingdom at 1080p, Metro's lowest 2 s 58.5 vs
     // 55.0 at 1440p. FSR 1 instead of bilinear cost too much there: Sand 1440p 60 -> 48.5.)
-    if (igpu) {
+    if (light) {
         g_settings.res_mode = RES_Q50, g_settings.game_dynres = true, g_settings.console_mode = CONSOLE_DOCKED;
-        snprintf(what, sizeof what, "internal resolution 50%%, dynamic resolution");
+        g_settings.deband = false;  // avoids 2x VRAM/bandwidth RGBA16F promotion on bandwidth-limited GPUs
+        snprintf(what, sizeof what, "internal resolution 50%%, dynamic resolution, smooth gradients off");
     }
     if (low_ram) {
         g_settings.memory = MEMORY_LOW;
@@ -195,7 +212,8 @@ static void settings_low_end(bool note) {
         snprintf(what + l, sizeof what - l, ", Low GPU memory mode");
     }
     char pc[80];  // (RAM rounded to whole GB: Windows counts an 8 GB laptop's as 7.8 or so)
-    snprintf(pc, sizeof pc, "%s%s", igpu ? "integrated graphics" : "", igpu && low_ram ? " and " : "");
+    snprintf(pc, sizeof pc, "%s%s", igpu ? "integrated graphics" : weak ? "a low-end graphics card" : "",
+             light && low_ram ? " and " : "");
     if (low_ram)
         snprintf(pc + strlen(pc), sizeof pc - strlen(pc), "%llu GB of RAM", (unsigned long long)((ram + (512ull << 20)) >> 30));
     if (note)
@@ -521,6 +539,8 @@ void settings_load(void) {
         else if (!strcmp(key, "monitor")) { int m = atoi(val); g_settings.monitor = m >= 0 && m <= 64 ? m : 0; }
         else if (!strcmp(key, "mod_off")) settings_set_mod_off(val, true);
         else if (!strcmp(key, "volume")) g_settings.volume = (float)atof(val);
+        else if (!strcmp(key, "volume_music")) { int v = atoi(val); g_settings.volume_music = v < 0 ? 0 : v > 200 ? 200 : v; }
+        else if (!strcmp(key, "volume_sfx")) { int v = atoi(val); g_settings.volume_sfx = v < 0 ? 0 : v > 200 ? 200 : v; }
         else if (!strcmp(key, "reverb")) g_settings.reverb = atoi(val) != 0;
         else if (!strcmp(key, "audio_output"))
             g_settings.audio_output = !strcmp(val, "stereo") ? AUDIO_OUT_STEREO : !strcmp(val, "5.1") ? AUDIO_OUT_SURROUND : AUDIO_OUT_AUTO;
@@ -601,6 +621,7 @@ void settings_load(void) {
         else if (!strcmp(key, "frame_gen")) g_settings.frame_gen = !strcmp(val, "fsr") ? FG_FSR : !strcmp(val, "dlss") ? FG_DLSS : FG_OFF;
         else if (!strcmp(key, "hud_position")) g_settings.hud_edges = strcmp(val, "centered") != 0;
         else if (!strcmp(key, "snapshot_ui")) g_settings.snapshot_clean = !strcmp(val, "hidden");
+        else if (!strcmp(key, "tutorial_videos")) g_settings.tutorial_videos = atoi(val) != 0;
         else if (!strcmp(key, "narrow_view")) g_settings.narrow_full = !strcmp(val, "full");
         else if (!strcmp(key, "low_latency")) { int v = atoi(val); g_settings.low_latency = v >= 0 && v <= 2 ? v : 0; }
         else if (!strcmp(key, "fsr3_mode")) g_settings.fsr3_mode = named_option(val, fsr3_modes, DLSS_MODE_COUNT);
@@ -649,6 +670,16 @@ void settings_load(void) {
             g_settings.aspect = ASPECT_16_9;
             for (int i = 0; i < ASPECT_COUNT; i++) if (!strcmp(val, ASPECT_NAMES[i])) g_settings.aspect = i;
         }
+        else if (!strcmp(key, "stereo_mode")) {
+            g_settings.stereo_mode = STEREO_OFF;
+            for (int i = 0; i < STEREO_COUNT; i++) if (!strcmp(val, STEREO_NAMES[i])) g_settings.stereo_mode = i;
+        }
+        else if (!strcmp(key, "stereo_depth")) { float v = (float)atof(val); g_settings.stereo_depth = v >= 0.1f && v <= 6.0f ? v : 1.5f; }
+        else if (!strcmp(key, "stereo_auto_convergence")) g_settings.stereo_auto_converge = atoi(val) != 0;
+        else if (!strcmp(key, "stereo_converge_scale")) g_settings.stereo_converge_scale = clampi(atoi(val), 50, 200);
+        else if (!strcmp(key, "stereo_convergence")) g_settings.stereo_convergence = clampi(atoi(val), 100, 20000);
+        else if (!strcmp(key, "stereo_swap_eyes")) g_settings.stereo_swap_eyes = atoi(val) != 0;
+        else if (!strcmp(key, "stereo_full_rate")) g_settings.stereo_full_rate = atoi(val) != 0;
         else if (!strcmp(key, "console_mode")) g_settings.console_mode = !strcmp(val, "handheld") ? CONSOLE_HANDHELD : CONSOLE_DOCKED;
         else if (!strcmp(key, "game_dynres")) g_settings.game_dynres = atoi(val) != 0;
         else if (!strcmp(key, "frame_interp")) {}  // (120 FPS interpolation: removed 2026-11-16 - it crashed; an old "1" is ignored)
@@ -658,11 +689,15 @@ void settings_load(void) {
         }
         else if (!strcmp(key, "shader_preload")) g_settings.shader_preload = atoi(val) != 0;
         else if (!strcmp(key, "shader_known_only")) g_settings.shader_known_only = atoi(val) != 0;
-        else if (!strcmp(key, "shadow_quality")) g_settings.shadow_quality = atoi(val) < 0 ? 0 : atoi(val) > 2 ? 2 : atoi(val);
+        else if (!strcmp(key, "shadow_quality")) {
+            int v = !strcmp(val, "low") ? 3 : atoi(val);
+            g_settings.shadow_quality = v < 0 ? 0 : v > 3 ? 3 : v;
+        }
         else if (!strcmp(key, "bloom_quality"))  // (switch / high / off)
             g_settings.bloom_quality = !strcmp(val, "off") ? 2 : !strcmp(val, "high") || atoi(val) == 1 ? 1 : 0;
         else if (!strcmp(key, "ambient_occlusion"))  // (off / medium / high; 0.7.0's "on" was today's High)
             g_settings.ambient_occlusion = !strcmp(val, "medium") ? 1 : !strcmp(val, "high") || !strcmp(val, "on") ? 2 : 0;
+        else if (!strcmp(key, "far_anim")) g_settings.far_anim = atoi(val) < 0 ? 0 : atoi(val) > 2 ? 2 : atoi(val);
         else if (!strcmp(key, "draw_distance")) g_settings.draw_distance = atoi(val) < 0 ? 0 : atoi(val) > 2 ? 2 : atoi(val);
         // (on / off; "auto" and the older 0 / 1 were the earlier defaults - now on, as the default is)
         else if (!strcmp(key, "early_fences")) g_settings.early_fences = strcmp(val, "off") != 0;
@@ -718,6 +753,7 @@ void settings_load(void) {
         else if (!strcmp(key, "menu_guide_button")) g_settings.menu_guide_button = atoi(val) != 0;
         else if (!strcmp(key, "mouse_camera")) g_settings.mouse_camera = atoi(val) != 0;
         else if (!strcmp(key, "mouse_menus")) g_settings.mouse_menus = atoi(val) != 0;
+        else if (!strcmp(key, "game_cursor")) g_settings.game_cursor = atoi(val) != 0;
         else if (!strcmp(key, "mouse_sensitivity")) {
             g_settings.mouse_sensitivity = atoi(val) < 25 ? 25 : atoi(val) > 400 ? 400 : atoi(val);
             if (!mouse_vertical_set) g_settings.mouse_sensitivity_y = g_settings.mouse_sensitivity;
@@ -728,6 +764,8 @@ void settings_load(void) {
         }
         else if (!strcmp(key, "mouse_invert_x")) g_settings.mouse_invert_x = atoi(val) != 0;
         else if (!strcmp(key, "mouse_invert_y")) g_settings.mouse_invert_y = atoi(val) != 0;
+        else if (!strcmp(key, "snapshot_camera"))
+            g_settings.snapshot_camera = atoi(val) < 10 ? 10 : atoi(val) > 200 ? 200 : atoi(val);
         else if (!strcmp(key, "stick_camera_x"))
             g_settings.stick_camera_x = atoi(val) < 25 ? 25 : atoi(val) > 400 ? 400 : atoi(val);
         else if (!strcmp(key, "stick_camera_y"))
@@ -783,6 +821,7 @@ void settings_save(void) {
     }
     fprintf(f, "monitor = %d\n", g_settings.monitor);
     fprintf(f, "volume = %.2f\n", g_settings.volume);
+    fprintf(f, "volume_music = %d\nvolume_sfx = %d\n", g_settings.volume_music, g_settings.volume_sfx);
     fprintf(f, "reverb = %d\n", g_settings.reverb);
     fprintf(f, "audio_output = %s\n", g_settings.audio_output == AUDIO_OUT_STEREO ? "stereo" :
                                       g_settings.audio_output == AUDIO_OUT_SURROUND ? "5.1" : "auto");
@@ -842,6 +881,7 @@ void settings_save(void) {
     fprintf(f, "low_latency = %d\n", g_settings.low_latency);
     fprintf(f, "hud_position = %s\n", g_settings.hud_edges ? "edges" : "centered");
     fprintf(f, "snapshot_ui = %s\n", g_settings.snapshot_clean ? "hidden" : "shown");
+    fprintf(f, "tutorial_videos = %d\n", g_settings.tutorial_videos);
     fprintf(f, "narrow_view = %s\n", g_settings.narrow_full ? "full" : "cropped");
     fprintf(f, "temporal_backend = %s\n", temporal_backends[g_settings.temporal_backend]);
     fprintf(f, "fsr3_mode = %s\n", fsr3_modes[g_settings.fsr3_mode]);
@@ -860,6 +900,13 @@ void settings_save(void) {
     fprintf(f, "hud_quality = %s\n", g_settings.hud_quality ? "high" : "switch");
     fprintf(f, "aspect = %s\n", ASPECT_NAMES[g_settings.aspect >= 0 && g_settings.aspect < ASPECT_COUNT ? g_settings.aspect : 0]);
     fprintf(f, "console_mode = %s\n", g_settings.console_mode == CONSOLE_HANDHELD ? "handheld" : "docked");
+    fprintf(f, "stereo_mode = %s\n", STEREO_NAMES[g_settings.stereo_mode >= 0 && g_settings.stereo_mode < STEREO_COUNT ? g_settings.stereo_mode : 0]);
+    fprintf(f, "stereo_depth = %.2f\n", g_settings.stereo_depth);
+    fprintf(f, "stereo_auto_convergence = %d\n", g_settings.stereo_auto_converge);
+    fprintf(f, "stereo_converge_scale = %d\n", g_settings.stereo_converge_scale);
+    fprintf(f, "stereo_convergence = %d\n", g_settings.stereo_convergence);
+    fprintf(f, "stereo_swap_eyes = %d\n", g_settings.stereo_swap_eyes);
+    fprintf(f, "stereo_full_rate = %d\n", g_settings.stereo_full_rate);
     fprintf(f, "game_dynres = %d\n", g_settings.game_dynres);
     if (g_settings.aniso) fprintf(f, "aniso = %d\n", g_settings.aniso);
     else fprintf(f, "aniso = game\n");
@@ -871,6 +918,7 @@ void settings_save(void) {
     fprintf(f, "bloom_quality = %s\n", g_settings.bloom_quality == 2 ? "off" : g_settings.bloom_quality ? "high" : "switch");
     fprintf(f, "ambient_occlusion = %s\n", g_settings.ambient_occlusion == 2 ? "high" : g_settings.ambient_occlusion ? "medium" : "off");
     fprintf(f, "draw_distance = %d\n", g_settings.draw_distance);
+    fprintf(f, "far_anim = %d\n", g_settings.far_anim);
     fprintf(f, "texture_detail = %d\n", g_settings.texture_detail);
     fprintf(f, "early_fences = %s\n", g_settings.early_fences ? "on" : "off");
     fprintf(f, "record_thread = %s\n", g_settings.record_thread > 0 ? "on" : g_settings.record_thread == 0 ? "off" : "auto");
@@ -913,10 +961,12 @@ void settings_save(void) {
     fprintf(f, "menu_guide_button = %d\n", g_settings.menu_guide_button);
     fprintf(f, "mouse_camera = %d\n", g_settings.mouse_camera);
     fprintf(f, "mouse_menus = %d\n", g_settings.mouse_menus);
+    fprintf(f, "game_cursor = %d\n", g_settings.game_cursor);
     fprintf(f, "mouse_sensitivity = %d\n", g_settings.mouse_sensitivity);
     fprintf(f, "mouse_sensitivity_y = %d\n", g_settings.mouse_sensitivity_y);
     fprintf(f, "mouse_invert_x = %d\n", g_settings.mouse_invert_x);
     fprintf(f, "mouse_invert_y = %d\n", g_settings.mouse_invert_y);
+    fprintf(f, "snapshot_camera = %d\n", g_settings.snapshot_camera);
     fprintf(f, "stick_camera_x = %d\n", g_settings.stick_camera_x);
     fprintf(f, "stick_camera_y = %d\n", g_settings.stick_camera_y);
     fprintf(f, "stick_camera_invert_x = %d\n", g_settings.stick_camera_invert_x);
@@ -1037,11 +1087,11 @@ bool settings_restore_switch(char *backup, size_t backup_size) {
     KEEP(stick_deadzone_l); KEEP(stick_deadzone_r); KEEP(stick_range_l); KEEP(stick_range_r); KEEP(motion_gyro_sens);
     KEEP(shake_homing); KEEP(dsu); KEEP(dsu_port); KEEP(dsu_slot);
     memcpy(g_settings.dsu_host, keep.dsu_host, sizeof keep.dsu_host);
-    KEEP(motion_shake_threshold); KEEP(mouse_camera); KEEP(mouse_menus); KEEP(mouse_sensitivity);
-    KEEP(mouse_sensitivity_y); KEEP(mouse_invert_x); KEEP(mouse_invert_y); KEEP(stick_camera_x); KEEP(stick_camera_y);
+    KEEP(motion_shake_threshold); KEEP(mouse_camera); KEEP(mouse_menus); KEEP(game_cursor); KEEP(mouse_sensitivity);
+    KEEP(mouse_sensitivity_y); KEEP(mouse_invert_x); KEEP(mouse_invert_y); KEEP(snapshot_camera); KEEP(stick_camera_x); KEEP(stick_camera_y);
     KEEP(sherm_aim_x); KEEP(sherm_aim_y);
     KEEP(stick_camera_invert_x); KEEP(stick_camera_invert_y); KEEP(prompts); KEEP(language); KEEP(menu_language);
-    KEEP(monitor); KEEP(volume); KEEP(mute_unfocused); KEEP(config_at_start); KEEP(reduce_motion); KEEP(menu_dark); KEEP(menu_guide_button); KEEP(check_updates); KEEP(discord_presence);
+    KEEP(monitor); KEEP(volume); KEEP(volume_music); KEEP(volume_sfx); KEEP(mute_unfocused); KEEP(config_at_start); KEEP(reduce_motion); KEEP(menu_dark); KEEP(menu_guide_button); KEEP(check_updates); KEEP(discord_presence);
     KEEP(online);
 #undef KEEP
     memcpy(g_settings.gpu, keep.gpu, sizeof keep.gpu);

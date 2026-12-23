@@ -90,17 +90,20 @@ static uint64_t gvec(int at, float x, float y) {
     return g_mem + at;
 }
 
-// The row's text in the game's language (al::getLanguageString), in words its fonts have
-static const Char16 *row_text(const char *lang) {
-    static const struct { const char *lang; const Char16 *text; } map[] = {
-        {"ja", u"ゲームを終了"}, {"fr", u"Quitter le jeu"}, {"de", u"Spiel beenden"}, {"it", u"Esci dal gioco"},
-        {"es", u"Salir del juego"}, {"nl", u"Spel afsluiten"}, {"ru", u"Выйти из игры"}, {"ko", u"게임 종료"},
+// The row's text in the game's language (al::getLanguageString), in words its fonts have. The title's free part has room
+// for 10 characters ("Esci dal gioco" came out as "Esci dal", #296), and more can't be had: the layout library has its
+// allocator only while the game makes a layout. So the title's words are short ones.
+static const Char16 *row_text(const char *lang, bool title) {
+    static const struct { const char *lang; const Char16 *text, *brief; } map[] = {
+        {"ja", u"ゲームを終了", u"ゲームを終了"}, {"fr", u"Quitter le jeu", u"Quitter"}, {"de", u"Spiel beenden", u"Beenden"},
+        {"it", u"Esci dal gioco", u"Esci"}, {"es", u"Salir del juego", u"Salir"}, {"nl", u"Spel afsluiten", u"Afsluiten"},
+        {"ru", u"Выйти из игры", u"Выйти"}, {"ko", u"게임 종료", u"게임 종료"},
     };
     if (!strcmp(lang, "CNzh")) return u"退出游戏";
     if (!strcmp(lang, "TWzh")) return u"退出遊戲";
     if (strlen(lang) == 4)
         for (size_t i = 0; i < sizeof map / sizeof *map; i++)
-            if (!strcmp(lang + 2, map[i].lang)) return map[i].text;
+            if (!strcmp(lang + 2, map[i].lang)) return title ? map[i].brief : map[i].text;
     return u"Exit Game";
 }
 
@@ -161,7 +164,7 @@ static void set_up(Cpu *c, uint64_t self) {
     guest_fn(c, g_a->show_pane, lay + 8, g_mem + S_PANE, 0, 0);
     place(c, self);
     uint64_t lang = guest_fn(c, g_a->language, 0, 0, 0, 0);
-    const Char16 *t = row_text(lang ? (const char *)(uintptr_t)lang : "");
+    const Char16 *t = row_text(lang ? (const char *)(uintptr_t)lang : "", title);
     Char16 *buf = (Char16 *)(uintptr_t)(g_mem + S_TEXT);
     int k = 0;
     for (; t[k] && k < 0xff; k++) buf[k] = t[k];

@@ -19,6 +19,7 @@
 #include "../input_bind.h"
 #include "../input_players.h"
 #include "../input_family.h"
+#include "../input_hints.h"
 #include "../kernel.h"
 #include "../nvn/kbprompts.h"
 #include "motion_gate.h"
@@ -424,6 +425,12 @@ static void menu_wheel_notch(int down) {
     if (mouse_code_bound(down ? BIND_WHEEL_DOWN : BIND_WHEEL_UP) || !in_game_menu()) return;
     if (atomic_load(&menu_wheel_steps[down]) < 8) atomic_fetch_add(&menu_wheel_steps[down], 1);
 }
+// The A now held is a left click: where it is, in layout coordinates (PC Settings' own pages: which of a row's arrows)
+bool input_menu_click(float *x, float *y) {
+    uint8_t l = menu_mouse_latch[0];
+    *x = atomic_load(&pointer_lx), *y = atomic_load(&pointer_ly);
+    return l && l != 0xff && l != LATCH_MAP;
+}
 static uint64_t menu_mouse_bits(void) {
     uint64_t b = 0, now = plat_now_ns();
     for (int i = 0; i < 3; i++) {
@@ -681,6 +688,7 @@ float odyssey_sherm_aim(int axis) {
 // camera reads its stick here - the right stick as the player's camera functions make it
 // (PlayerCameraFunction::calcCameraMoveInput(out, this->actor), what the game's own body does), and the mouse on top,
 // with no stick's limit (mouse_camera_frame). (The poser's options - inverted axes - apply after it, as to the stick.)
+extern bool odyssey_snapshot_mode(void);  // (odyssey_warp.c)
 void hle__ZNK18ProjectCameraInput14calcInputStickEPN4sead7Vector2IfEE(Cpu *c) {
     uint64_t self = c->x[0], out = c->x[1];
     c->x[0] = out;
@@ -691,6 +699,8 @@ void hle__ZNK18ProjectCameraInput14calcInputStickEPN4sead7Vector2IfEE(Cpu *c) {
     if (!out || menu_input_captured()) return;
     float x, y;
     mouse_camera_frame(&x, &y);
+    float snap = odyssey_snapshot_mode() ? g_settings.snapshot_camera / 100.0f : 1;  // (#124)
+    x *= snap, y *= snap;
     float *v = (float *)(uintptr_t)out;
     float stick_x = v[0], stick_y = v[1];
     // Stick speed (#111): the game's camera ignores the stick below 0.30 of its reach and turns in proportion to the
@@ -702,7 +712,7 @@ void hle__ZNK18ProjectCameraInput14calcInputStickEPN4sead7Vector2IfEE(Cpu *c) {
         const float dz = 0.30f;
         float m = sqrtf(v[0] * v[0] + v[1] * v[1]);
         if (m > dz) {
-            float sx = g_settings.stick_camera_x / 100.0f, sy = g_settings.stick_camera_y / 100.0f;
+            float sx = snap * g_settings.stick_camera_x / 100.0f, sy = snap * g_settings.stick_camera_y / 100.0f;
             float ax = v[0] / m * (dz + sx * (m - dz)), ay = v[1] / m * (dz + sy * (m - dz));
             float n = sqrtf(ax * ax + ay * ay);
             if (n > 1.0f) ax /= n, ay /= n;  // (the game's own top speed)
@@ -829,10 +839,16 @@ static void note_style(void) {
     input_cappy_style_changed();
 }
 void input_controller_style_changed(void) { note_style(); }  // (the menu, Controller type)
+static _Atomic int pad_hint;  // HINT_PAD_*: whose name the game's lines say (hle/odyssey_hints.c, #149)
 static void note_family(void) {
     int f = input_controller_family(pad);
     if (f != pad_family) LOG("[input] button prompts: %s controller\n", f == 1 ? "Xbox" : f == 2 ? "PlayStation" : "Nintendo / other");
     pad_family = f;
+    SDL_GamepadType t = pad ? SDL_GetGamepadType(pad) : SDL_GAMEPAD_TYPE_UNKNOWN;
+    pad_hint = t == SDL_GAMEPAD_TYPE_PS5 ? HINT_PAD_DUALSENSE : t == SDL_GAMEPAD_TYPE_PS4 ? HINT_PAD_DUALSHOCK
+             : t == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO || t == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_LEFT ||
+               t == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_RIGHT || t == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_PAIR ? HINT_PAD_NINTENDO
+             : pad && SDL_GetGamepadVendor(pad) == 0x28DE && SDL_GetGamepadProduct(pad) == 0x1205 ? HINT_PAD_DECK : HINT_PAD_OTHER;
     note_style();
 }
 int input_pad_family(void) {
@@ -850,7 +866,7 @@ int input_pad_family(void) {
 // turned into the Switch's axes and units (as Switch emulators do: acceleration in G, rotation in turns a second,
 // the angle and orientation integrated from it). Controls tab "Motion controls" (`motion` in settings.ini).
 static pthread_mutex_t motion_lock = PTHREAD_MUTEX_INITIALIZER;
-static struct {
+typedef struct {
     bool on;              // the active pad has a gyro or an accelerometer
     float accel[3], gyro[3], angle[3], dir[9];
     uint64_t gyro_ns;     // the last gyro sample's time (sensor clock)
@@ -870,8 +886,16 @@ static struct {
     int hist_n, hist_head;
     uint64_t tick_sensor_ns, last_push_ns;
     unsigned shake_ticks;
-} mot = {.dir = {1, 0, 0, 0, 1, 0, 0, 0, 1},
-         .gate.last = {[2] = -1, [9] = 1, [13] = 1, [17] = 1}};
+} Motion;
+#define MOTION_REST {.dir = {1, 0, 0, 0, 1, 0, 0, 0, 1}, .gate.last = {[2] = -1, [9] = 1, [13] = 1, [17] = 1}}
+// One for each hand that moves by itself (#299): a pair of Joy-Cons has two sensors, and the game tells a throw with one
+// hand from one with both by them; player two's Cappy has his own. (While both hands got the right Joy-Con's motion, the
+// left one did nothing and every throw was one with both hands: never a plain one.)
+enum { M_MARIO, M_MARIO_LEFT, M_CAPPY, M_CAPPY_LEFT, M_COUNT };
+static Motion g_mots[M_COUNT] = {MOTION_REST, MOTION_REST, MOTION_REST, MOTION_REST};
+static _Thread_local Motion *g_mot = &g_mots[M_MARIO];  // (the one this thread works on: set back to Mario's after)
+#define mot (*g_mot)
+static bool mot_cappy(void) { return g_mot >= &g_mots[M_CAPPY]; }
 
 #define MOTION_TICK_NS 5000000ull  // (200 Hz, as the Switch's)
 // The Shake button / key shaking now (or a homing throw's short shake). While it does, the motion states come from the
@@ -883,6 +907,7 @@ static _Atomic uint64_t flick_inject_until_ns;  // (the spin throw button: a sid
 static _Atomic uint64_t upflick_inject_until_ns;  // (the up throw button: an upward flick until then)
 static _Atomic uint64_t downflick_inject_until_ns;  // (the down throw button: a downward flick until then)
 static bool shake_held(uint64_t now) {
+    if (mot_cappy()) return input_cappy_shake() && !g_settings.shake_homing;
     return (!g_settings.shake_homing && (atomic_load(&shake_pad_down) || bound_key(g_settings.motion_shake_key))) ||
            now < atomic_load(&shake_inject_until_ns) || now < atomic_load(&flick_inject_until_ns) ||
            now < atomic_load(&upflick_inject_until_ns) || now < atomic_load(&downflick_inject_until_ns);
@@ -994,10 +1019,20 @@ static void motion_push(uint64_t now) {
         // (1.2.5's shake, kept: a 30 ms turn before the shake's rise, then stillness - tried for #204 on 2026-12-06 -
         // left in-air presses with no throw at all, keyboard and gyro alike; the game reads a turn before the rise as
         // the swing's end. Measure any change here with 3+ runs of the spin test: see the motion-swing notes.)
-        bool flip = (mot.shake_ticks++ / 3) & 1;
-        f[0] = 0, f[1] = flip ? 3.5f : -3.5f, f[2] = -1;
+        // Held, the Shake button shakes in bursts, 100 ms on and 100 ms still, as a hand does (#168): the game takes a
+        // swing from the rise of the acceleration's size - its average over six updates against the six before
+        // (calcHistory's last part, 0x864ed0; update, 0x86594c: above a threshold, until it stops rising). Shaken at one
+        // strength, up or down alike, it rises once, as the button goes down: one roll, one throw per press. (A real
+        // pad's pose, or a late frame, now and then made a second one: rolls that came and went with each load.)
+        // ODYSSEY_SHAKE_STEADY=1: at one strength, as before.
+        static int steady = -1;
+        if (steady < 0) steady = getenv("ODYSSEY_SHAKE_STEADY") && atoi(getenv("ODYSSEY_SHAKE_STEADY")) != 0;
+        unsigned tick = mot.shake_ticks++;
+        bool still = !steady && !flick && !upflick && !downflick && now >= atomic_load(&shake_inject_until_ns) && tick / 20 % 2;
+        bool flip = (tick / 3) & 1;
+        f[0] = 0, f[1] = still ? 0 : flip ? 3.5f : -3.5f, f[2] = -1;
         f[3] = upflick ? up_turn : downflick ? -up_turn : 0, f[4] = upflick || downflick ? 0 : flick ? 4.0f : 0,
-        f[5] = upflick || downflick || flick ? 0 : flip ? 1.5f : -1.5f;
+        f[5] = upflick || downflick || flick || still ? 0 : flip ? 1.5f : -1.5f;
         // (Tests for #204 / #168 - the Spin throw button with a gyro controller gives fewer spins than the keyboard:
         // ODYSSEY_SHAKE_KEEP_POSE=1 keeps the controller's real pose while it shakes, where the level one below replaces
         // it - a flat controller reads (-1, -1, 1) as the game has it, so the pose turns half a turn as the swing begins -
@@ -1027,8 +1062,7 @@ static void motion_push(uint64_t now) {
 
 void input_motion_settle(void) {
     pthread_mutex_lock(&motion_lock);
-    motion_gate_settle(&mot.gate, plat_now_ns());
-    mot.gyro_ns = 0;
+    for (int i = 0; i < M_COUNT; i++) motion_gate_settle(&g_mots[i].gate, plat_now_ns()), g_mots[i].gyro_ns = 0;
     pthread_mutex_unlock(&motion_lock);
 }
 
@@ -1038,11 +1072,14 @@ void input_motion_settle(void) {
 void input_motion_calibrate(void) {
     pthread_mutex_lock(&motion_lock);
     uint64_t now = plat_now_ns();
-    memset(&mot.bias, 0, sizeof mot.bias);
-    motion_gate_settle(&mot.gate, now);
-    mot.gate.settle_until_ns = now + 2000000000ull;
-    mot.calibrate_until_ns = now + 2000000000ull;
-    mot.calibrated = false;
+    for (g_mot = &g_mots[M_MARIO_LEFT]; g_mot >= g_mots; g_mot--) {  // (the left Joy-Con's too, for this session)
+        memset(&mot.bias, 0, sizeof mot.bias);
+        motion_gate_settle(&mot.gate, now);
+        mot.gate.settle_until_ns = now + 2000000000ull;
+        mot.calibrate_until_ns = now + 2000000000ull;
+        mot.calibrated = false;
+    }
+    g_mot = &g_mots[M_MARIO];
     pthread_mutex_unlock(&motion_lock);
 }
 int input_motion_calibration(void) {
@@ -1050,6 +1087,39 @@ int input_motion_calibration(void) {
     int r = !mot.on ? -1 : mot.calibrate_until_ns ? 1 : mot.calibrated ? 2 : 0;
     pthread_mutex_unlock(&motion_lock);
     return r;
+}
+
+// A hand's motion from the start (motion_lock held)
+static void motion_begin(int which, bool accel, bool gyro) {
+    g_mot = &g_mots[which];
+    mot.on = accel || gyro;
+    memset(mot.accel, 0, sizeof mot.accel);
+    mot.accel[2] = -1;  // (at rest, lying flat)
+    memset(mot.gyro, 0, sizeof mot.gyro);
+    memset(mot.angle, 0, sizeof mot.angle);
+    static const float id[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+    memcpy(mot.dir, id, sizeof id);
+    mot.gyro_ns = 0;
+    motion_gate_init(&mot.gate);
+    mot.filter.ready = false;
+    memset(&mot.bias, 0, sizeof mot.bias);
+    if (which == M_MARIO) memcpy(mot.bias.bias, g_settings.motion_gyro_bias, sizeof mot.bias.bias);  // (a saved calibration, else 0)
+    motion_gate_settle(&mot.gate, plat_now_ns());
+    mot.has_gyro = gyro;
+    memset(mot.err_i, 0, sizeof mot.err_i);
+    mot.tick_sensor_ns = 0;
+    g_mot = &g_mots[M_MARIO];
+}
+static bool sensor_on(SDL_Gamepad *p, SDL_SensorType t) { return p && SDL_GamepadHasSensor(p, t) && SDL_SetGamepadSensorEnabled(p, t, true); }
+// Player two's controller (hle/input_players.c, the event thread); NULL: none
+void input_cappy_motion(SDL_Gamepad *p) {
+    bool a = sensor_on(p, SDL_SENSOR_ACCEL), g = sensor_on(p, SDL_SENSOR_GYRO);
+    bool la = sensor_on(p, SDL_SENSOR_ACCEL_L), lg = sensor_on(p, SDL_SENSOR_GYRO_L);
+    pthread_mutex_lock(&motion_lock);
+    motion_begin(M_CAPPY, a, g);
+    motion_begin(M_CAPPY_LEFT, la, lg);
+    pthread_mutex_unlock(&motion_lock);
+    if (p) LOG("[cappy] motion: %s%s\n", g ? "gyro" : a ? "accelerometer" : "none on this controller", lg ? ", both Joy-Cons" : "");
 }
 
 static void motion_open(void) {
@@ -1070,31 +1140,35 @@ static void motion_open(void) {
         SDL_free(ids);
     }
     if (src) {
-        a = SDL_GamepadHasSensor(src, SDL_SENSOR_ACCEL) && SDL_SetGamepadSensorEnabled(src, SDL_SENSOR_ACCEL, true);
-        g = SDL_GamepadHasSensor(src, SDL_SENSOR_GYRO) && SDL_SetGamepadSensorEnabled(src, SDL_SENSOR_GYRO, true);
+        a = sensor_on(src, SDL_SENSOR_ACCEL), g = sensor_on(src, SDL_SENSOR_GYRO);
     }
+    bool la = sensor_on(src, SDL_SENSOR_ACCEL_L), lg = sensor_on(src, SDL_SENSOR_GYRO_L);  // (a pair: the right one is the plain sensor)
     motion_src_id = src ? SDL_GetGamepadID(src) : 0;
+    if (src && src != pad) pad_hint = HINT_PAD_DECK;
     if (src && src != pad) LOG("[input] motion: from %s (the Steam Deck's own controller; Steam Input's has no gyro)\n",
                                SDL_GetGamepadName(src));
     pthread_mutex_lock(&motion_lock);
-    mot.on = a || g;
-    memset(mot.accel, 0, sizeof mot.accel);
-    mot.accel[2] = -1;  // (at rest, lying flat)
-    memset(mot.gyro, 0, sizeof mot.gyro);
-    memset(mot.angle, 0, sizeof mot.angle);
-    static const float id[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
-    memcpy(mot.dir, id, sizeof id);
-    mot.gyro_ns = 0;
-    motion_gate_init(&mot.gate);
-    mot.filter.ready = false;
-    memset(&mot.bias, 0, sizeof mot.bias);
-    memcpy(mot.bias.bias, g_settings.motion_gyro_bias, sizeof mot.bias.bias);  // (a saved calibration, else 0)
-    motion_gate_settle(&mot.gate, plat_now_ns());
-    mot.has_gyro = g;
-    memset(mot.err_i, 0, sizeof mot.err_i);
-    mot.tick_sensor_ns = 0;
+    motion_begin(M_MARIO, a, g);
+    motion_begin(M_MARIO_LEFT, la, lg);
     pthread_mutex_unlock(&motion_lock);
-    if (pad) LOG("[input] motion: %s%s%s\n", a ? "accelerometer" : "", a && g ? " and " : "", g ? "gyro" : a ? "" : "none on this controller");
+    if (pad) LOG("[input] motion: %s%s%s%s\n", a ? "accelerometer" : "", a && g ? " and " : "", g ? "gyro" : a ? "" : "none on this controller",
+                 la || lg ? ", both Joy-Cons" : "");
+}
+
+// ODYSSEY_HINT_PAD=dualsense|dualshock|deck|pro|other: as with that controller, with a gyro; xbox: without one (tests)
+int input_hint_pad(bool *motion, bool *keys, bool *game) {
+    static int env = -2;
+    if (env == -2) {
+        static const char *const names[] = {"other", "pro", "dualsense", "dualshock", "deck", "xbox"};
+        const char *e = getenv("ODYSSEY_HINT_PAD");
+        env = -1;
+        for (int i = 0; e && i < 6; i++) if (!strcmp(e, names[i])) env = i;
+    }
+    int p = g_settings.prompts;
+    *motion = env >= 0 ? env < 5 : mot.on && g_settings.motion;
+    *keys = env < 0 && (p == PROMPTS_KEYBOARD || ((p == PROMPTS_AUTO) && (kbprompts_on_keyboard() || !motion_src_id)));
+    *game = p == PROMPTS_SWITCH || pad_style != 1;
+    return env >= 0 ? env % 5 : pad_hint;
 }
 
 // A rotation of the orientation by w (radians) about each axis: R' = R * exp([w]x) (Rodrigues), kept orthonormal
@@ -1130,47 +1204,36 @@ static void motion_use_dsu(void) {
     }
     motion_src_id = DSU_JOYSTICK_ID;
     pthread_mutex_lock(&motion_lock);
-    mot.on = true;
-    memset(mot.accel, 0, sizeof mot.accel);
-    mot.accel[2] = -1;
-    memset(mot.gyro, 0, sizeof mot.gyro);
-    memset(mot.angle, 0, sizeof mot.angle);
-    static const float id[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
-    memcpy(mot.dir, id, sizeof id);
-    mot.gyro_ns = 0;
-    motion_gate_init(&mot.gate);
-    mot.filter.ready = false;
-    memset(&mot.bias, 0, sizeof mot.bias);
-    memcpy(mot.bias.bias, g_settings.motion_gyro_bias, sizeof mot.bias.bias);
-    motion_gate_settle(&mot.gate, plat_now_ns());
-    mot.has_gyro = true;
-    memset(mot.err_i, 0, sizeof mot.err_i);
-    mot.tick_sensor_ns = 0;
+    motion_begin(M_MARIO, true, true);
+    motion_begin(M_MARIO_LEFT, false, false);  // (both hands get the server's)
     pthread_mutex_unlock(&motion_lock);
     LOG("[input] motion: from the DSU server\n");
 }
 
 static void motion_event(const SDL_GamepadSensorEvent *e) {
-    bool dsu = e->which == DSU_JOYSTICK_ID;
-    if ((!pad && !dsu) || !motion_src_id || motion_src_id != e->which) return;
-    if (!dsu && e->sensor == SDL_SENSOR_ACCEL && motion_src_id != SDL_GetGamepadID(pad) && !e->data[0] && !e->data[1] && !e->data[2])
+    bool dsu = e->which == DSU_JOYSTICK_ID, left = e->sensor == SDL_SENSOR_ACCEL_L || e->sensor == SDL_SENSOR_GYRO_L;
+    bool cappy = !dsu && e->which && e->which == input_cappy_id() && e->which != motion_src_id;
+    if (!cappy && ((!pad && !dsu) || !motion_src_id || motion_src_id != e->which)) return;
+    int sensor = e->sensor == SDL_SENSOR_ACCEL_L ? SDL_SENSOR_ACCEL : e->sensor == SDL_SENSOR_GYRO_L ? SDL_SENSOR_GYRO : e->sensor;
+    if (!dsu && !cappy && e->sensor == SDL_SENSOR_ACCEL && motion_src_id != SDL_GetGamepadID(pad) && !e->data[0] && !e->data[1] && !e->data[2])
         steam_deck_imu_on();  // (the Deck's own controller under Steam Input, its sensor switched off by Steam)
     const float G = SDL_STANDARD_GRAVITY, TURN = 6.28318531f;
     pthread_mutex_lock(&motion_lock);
+    g_mot = &g_mots[(cappy ? M_CAPPY : M_MARIO) + left];
     // SDL: x right, y up, z toward the player (m/s^2, rad/s). The Switch: x = -x, y = z, z = -y (a mirror: the
     // rotation's axes the other way round)
     if (menu_input_captured()) mot.gate.blocked = true;
-    if (e->sensor == SDL_SENSOR_ACCEL) {
+    if (sensor == SDL_SENSOR_ACCEL) {
         mot.accel[0] = -e->data[0] / G, mot.accel[1] = e->data[2] / G, mot.accel[2] = -e->data[1] / G;
         for (int i = 0; i < 3; i++) mot.accel[i] = fmaxf(-7.0f, fminf(7.0f, mot.accel[i]));  // (the sensor's range)
-    } else if (e->sensor == SDL_SENSOR_GYRO) {
+    } else if (sensor == SDL_SENSOR_GYRO) {
         float g[3] = {e->data[0], -e->data[2], e->data[1]};  // rad/s
         for (int i = 0; i < 3; i++) mot.gyro[i] = fmaxf(-5.0f, fminf(5.0f, g[i] / TURN));
         uint64_t host_now = plat_now_ns();
         motion_bias_sample(&mot.bias, mot.accel, mot.gyro, host_now < mot.gate.settle_until_ns, host_now);
         if (mot.calibrate_until_ns && host_now >= mot.calibrate_until_ns) {  // (Calibrate gyro: the learned offset kept)
             mot.calibrate_until_ns = 0;
-            memcpy(g_settings.motion_gyro_bias, mot.bias.bias, sizeof mot.bias.bias);
+            if (g_mot == &g_mots[M_MARIO]) memcpy(g_settings.motion_gyro_bias, mot.bias.bias, sizeof mot.bias.bias);
             mot.calibrated = true;
             LOG("[input] motion: gyro calibrated, offset %.4f %.4f %.4f turns/s\n", mot.bias.bias[0], mot.bias.bias[1],
                 mot.bias.bias[2]);
@@ -1232,6 +1295,7 @@ static void motion_event(const SDL_GamepadSensorEvent *e) {
             pad ? SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_RIGHTX) : 0, pad ? SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_RIGHTY) : 0,
             (int)pad_lx, (int)pad_ly, (int)pad_rx, (int)pad_ry, pad ? SDL_GetGamepadName(pad) : "no controller");
     }
+    g_mot = &g_mots[M_MARIO];
     pthread_mutex_unlock(&motion_lock);
 }
 
@@ -1263,19 +1327,21 @@ HLE_FUNC("_ZN2nn3hid22GetSixAxisSensorStatesEPNS0_18SixAxisSensorStateEiRKNS0_19
     if ((int)c->x[1] < 1) { c->x[0] = 0; return; }
     memset(s, 0, 0x60);
     uint32_t player = (*(uint32_t *)(uintptr_t)c->x[2] >> 8) & 0xff;
-    if (player != 0) {
-        // Secondary motion is not implemented; never route Mario's sensor to Cappy.
+    if (player > 1 || (player == 1 && !input_cappy_id())) {
         static _Atomic int64_t secondary_sample;
         *(int64_t *)s = 5000000;
         *(int64_t *)(s + 8) = ++secondary_sample;
         float *f = (float *)(s + 0x10);
         f[2] = -1; f[9] = f[13] = f[17] = 1;
-        *(uint32_t *)(s + 0x58) = player == 1 && input_cappy_id();
         c->x[0] = 1;
         return;
     }
     uint64_t now = plat_now_ns();
     pthread_mutex_lock(&motion_lock);
+    int hand = player == 1 ? M_CAPPY : M_MARIO;  // (the handle's device: 0 the left Joy-Con of a pair, 1 the right)
+    if ((*(uint32_t *)(uintptr_t)c->x[2] & 0xff) == 5 && !(*(uint32_t *)(uintptr_t)c->x[2] >> 16 & 0xff) && g_mots[hand + 1].on) hand++;
+    g_mot = &g_mots[hand];
+    uint32_t src_id = player == 1 ? input_cappy_id() : motion_src_id;
     bool live = mot.on && g_settings.motion && !menu_input_captured();
     if (!mot.last_read_ns || (now > mot.last_read_ns && now - mot.last_read_ns > 500000000ull)) {
         motion_gate_settle(&mot.gate, now);
@@ -1287,7 +1353,7 @@ HLE_FUNC("_ZN2nn3hid22GetSixAxisSensorStatesEPNS0_18SixAxisSensorStateEiRKNS0_19
     // (A Switch 2 controller over Bluetooth sends a report every 8-30 ms, by the link Windows gives it, often a few
     // in one burst: within 20 ms these states were filled at the game's clock between its reports, a repeat of the
     // last reading, and aiming with it stuttered. Its reports carry their own times, so it gets 60 ms.)
-    uint64_t live_ns = motion_src_id && switch2_owns(motion_src_id) ? 60000000ull : 20000000ull;
+    uint64_t live_ns = src_id && switch2_owns(src_id) ? 60000000ull : 20000000ull;
     bool shaking = shake_held(now);
     bool sensor_live = live && mot.has_gyro && mot.last_push_ns && now - mot.last_push_ns < live_ns && !shaking;
     if (!sensor_live) {
@@ -1367,6 +1433,7 @@ HLE_FUNC("_ZN2nn3hid22GetSixAxisSensorStatesEPNS0_18SixAxisSensorStateEiRKNS0_19
                 f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8]);
         }
     }
+    g_mot = &g_mots[M_MARIO];
     pthread_mutex_unlock(&motion_lock);
     c->x[0] = (uint64_t)(n > 0 ? n : 1);
 }
@@ -1838,23 +1905,30 @@ RT_ON_RESET(input_reboot_reset) {
 // ODYSSEY_MOTION_TEST=<frame> (tests): a virtual controller with an accelerometer and a gyro appears at that frame,
 // lies still 2 s, then is shaken (up / down +-3 G at 8 Hz, 0.5 s), lies still 2 s, then turns (yaw, half a turn a
 // second, 1 s) - its samples at 200 Hz on its own clock, as a real one's
+// ODYSSEY_MOTION_TEST_HAND=left|right|both: a pair of Joy-Cons instead (with ODYSSEY_PAD_STYLE=dual), that hand flicked
+// up and down once every 2 s; ODYSSEY_MOTION_TEST_CAPPY=1: player two's controller (#299)
 static void motion_test_frame(uint64_t frame) {
     static long at = -2;
     if (at == -2) at = getenv("ODYSSEY_MOTION_TEST") ? atol(getenv("ODYSSEY_MOTION_TEST")) : -1;
     if (at < 0 || (long)frame < at) return;
     static SDL_Joystick *vj;
     static uint64_t t0, sent;
+    static int hands;
     if (!vj) {
-        static const SDL_VirtualJoystickSensorDesc sensors[2] = {{SDL_SENSOR_ACCEL, 200.0f}, {SDL_SENSOR_GYRO, 200.0f}};
+        static const SDL_VirtualJoystickSensorDesc sensors[4] = {{SDL_SENSOR_ACCEL, 200.0f}, {SDL_SENSOR_GYRO, 200.0f},
+                                                                 {SDL_SENSOR_ACCEL_L, 200.0f}, {SDL_SENSOR_GYRO_L, 200.0f}};
+        const char *h = getenv("ODYSSEY_MOTION_TEST_HAND");
+        hands = !h ? 0 : !strcmp(h, "left") ? 1 : !strcmp(h, "right") ? 2 : 3;
         SDL_VirtualJoystickDesc d;
         SDL_INIT_INTERFACE(&d);
         d.type = SDL_JOYSTICK_TYPE_GAMEPAD, d.naxes = 6, d.nbuttons = SDL_GAMEPAD_BUTTON_COUNT, d.name = "motion test pad";
-        d.nsensors = 2, d.sensors = sensors;
+        d.nsensors = hands ? 4 : 2, d.sensors = sensors;
         SDL_JoystickID id = SDL_AttachVirtualJoystick(&d);
         vj = id ? SDL_OpenJoystick(id) : NULL;
         SDL_Gamepad *gp = id ? SDL_OpenGamepad(id) : NULL;
         LOG("[input] motion test controller %s\n", vj && gp ? "attached" : SDL_GetError());
-        if (gp) use_pad(gp);
+        if (gp && getenv("ODYSSEY_MOTION_TEST_CAPPY")) input_cappy_assign(id);
+        else if (gp) use_pad(gp);
         t0 = SDL_GetTicksNS();
         return;
     }
@@ -1862,6 +1936,16 @@ static void motion_test_frame(uint64_t frame) {
     for (; t0 + sent * 5000000ull <= now; sent++) {
         double t = sent * 0.005;
         float a[3] = {0, 9.80665f, 0}, g[3] = {0, 0, 0};  // (SDL axes: lying flat, gravity felt along +y)
+        if (hands) {
+            float rest[3] = {0, 9.80665f, 0}, none[3] = {0, 0, 0};
+            double u = fmod(t, 2.0);
+            if (t >= 2.0 && u < 0.25) a[1] += 3.0f * 9.80665f * (float)sin(2 * 3.14159265 * 8 * u);
+            for (int k = 0; k < 2; k++) {  // (the left hand's sensors, then the right's)
+                SDL_SendJoystickVirtualSensorData(vj, k ? SDL_SENSOR_ACCEL : SDL_SENSOR_ACCEL_L, t0 + sent * 5000000ull, hands >> k & 1 ? a : rest, 3);
+                SDL_SendJoystickVirtualSensorData(vj, k ? SDL_SENSOR_GYRO : SDL_SENSOR_GYRO_L, t0 + sent * 5000000ull, none, 3);
+            }
+            continue;
+        }
         if (t >= 2.0 && t < 2.5) a[1] += 3.0f * 9.80665f * (float)sin(2 * 3.14159265 * 8 * (t - 2.0)), g[0] = 6.0f * (float)sin(2 * 3.14159265 * 8 * (t - 2.0));
         if (t >= 4.5 && t < 5.5) g[1] = 3.14159265f;  // (yaw: half a turn a second)
         SDL_SendJoystickVirtualSensorData(vj, SDL_SENSOR_ACCEL, t0 + sent * 5000000ull, a, 3);
@@ -2231,7 +2315,7 @@ HLE_FUNC("_ZN2nn3hid15GetNpadStyleSetERKj", hid_style_set) {
     static int nlog;
     if (nlog++ < 4) LOG("[input] GetNpadStyleSet id %#x\n", id);
     if (nlog == 1) note_style();  // (a forced style with no controller yet)
-    c->x[0] = id == 0 ? atomic_load(&pad_style) : (id == 1 && input_cappy_id()) ? 1 : 0; // no handheld controller
+    c->x[0] = id == 0 ? atomic_load(&pad_style) : (id == 1 && input_cappy_id()) ? (input_cappy_pair() ? 4 : 1) : 0; // no handheld controller
 }
 
 // BindNpadStyleSetUpdateEvent(id, SystemEventType*, clear mode): signaled once so the game sees a

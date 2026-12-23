@@ -68,6 +68,12 @@ extern const char *const g_language_codes[N_LANGUAGES];  // Persistencia; pt-BR 
 extern const char *const g_language_names[N_LANGUAGES];  // for the menu ("Auto", "Japanese", ..., "Spanish")
 
 enum { FG_OFF, FG_FSR, FG_DLSS, FG_COUNT };  // (frame_gen: AMD FSR - fsr3_sdk.c; NVIDIA DLSS - sl_glue.cpp)
+// Stereoscopic 3D (Display tab "3D display"; runtime/hle/odyssey_stereo.c draws the scene twice a frame from two cameras,
+// nvn/vulkan/exec.c puts the two pictures together, nvn/vulkan/leiasr.c / leiasr_linux.c weave them for a LeiaSR display):
+// SBS = side by side (each eye squeezed into half the width: 3D TVs and projectors), OU = over / under (half the
+// height each), LEIASR = the Leia SR runtime's weaver (Acer SpatialLabs, Samsung Odyssey 3D): Direct3D 11 on Windows, Vulkan on Linux
+enum { STEREO_OFF = 0, STEREO_SBS = 1, STEREO_OU = 2, STEREO_LEIASR = 3, STEREO_COUNT };
+static const char *const STEREO_NAMES[STEREO_COUNT] = {"off", "sbs", "ou", "leiasr"};
 enum { AUDIO_OUT_AUTO, AUDIO_OUT_STEREO, AUDIO_OUT_SURROUND, AUDIO_OUT_COUNT };  // (audio_output: Auto = 5.1 when the device has 6+ channels)
 
 typedef struct {
@@ -81,10 +87,21 @@ typedef struct {
     int antialias;       // AA_*: anti-aliasing of the game image before it is scaled to the window
     int dlss_mode, dlss_preset;  // Windows NVIDIA modes and model hints, applied during play
     bool temporal_off;   // the menu's Upscale method: Off (the default) - no temporal upscaler, whatever the modes below
+    int stereo_mode;        // STEREO_*: stereoscopic 3D output (Windows / Linux Vulkan)
+    float stereo_depth;     // 0.1..6 (%): the eyes' separation as the parallax of the far distance, in percent of the
+                            // picture's width (1.5: 1.5% - comfortable on a monitor; a TV across the room takes more)
+    bool stereo_auto_converge;  // on (default): the screen plane follows the camera's target (Mario, or what a cutscene
+                            // looks at), smoothed, snapping at a camera cut; off: stereo_convergence
+    int stereo_converge_scale;  // 50..200 (%): auto - the screen plane at this share of the target's distance (under 100:
+                            // Mario in front of the screen)
+    int stereo_convergence; // 100..20000: manual - the distance of the screen plane in the game's units (~1 cm each)
+    bool stereo_full_rate;  // 3D pictures at the full frame rate (twice the draws); off: the frame rate's draws shared by the eyes
+    bool stereo_swap_eyes;  // the left eye's picture on the right and the other way round (a display that expects it)
     int frame_gen;          // FG_*: frame generation (Windows; needs an Upscale method): a generated frame between each two
     int low_latency;        // 0 off, 1 on, 2 on + boost: NVIDIA Reflex (Streamline: sl_glue.cpp)
     int hud_edges;          // pictures wider than 16:9: 1 the HUD at the picture's edges (default), 0 in a centred 16:9 box
     bool snapshot_clean;    // Snapshot Mode without its white frame and button guide (runtime/hle/odyssey_120.c layout_draw)
+    bool tutorial_videos;   // the game's lower-right tutorial video popups (PlayGuideMovie layouts, #335)
     int narrow_full;        // pictures narrower than 16:9 (16:10, 4:3): 0 the 16:9 view's height, sides cut (default),
                             // 1 its full width, taller (runtime/hle/odyssey_wide.c, #112)
     int temporal_backend, fsr3_mode, fsr3_sharpness, fsr3_cas_sharpness;
@@ -106,6 +123,8 @@ typedef struct {
     bool deband;         // smooth gradients: the game's final picture in half floats, dithered into the window (Vulkan:
                          // nvn/vulkan/textures.c vk_deband)
     float volume;        // master volume, 1 = 100%
+    int volume_music;    // the game's music (title screen, radio), percent (0-200), on top of the master volume
+    int volume_sfx;      // sound effects and voices, percent (0-200), on top of the master volume
     bool reverb;         // the audio renderer's reverb effect
     int audio_output;    // AUDIO_OUT_*: what the game is told the TV has (services/audio.c audio_channels, #35)
     bool movie_audio;
@@ -161,10 +180,12 @@ typedef struct {
     int motion_shake_threshold;  // tenths of a G, 0..20: smaller jolts than this are not passed on (rumble, #107)
     bool mouse_camera;   // the mouse turns the camera (the right stick; the pointer is held in the window while playing)
     bool mouse_menus;    // in the game's menus, the mouse buttons are A / B (bound or not) and an unbound wheel the D-pad (hle/input.c, #64)
+    bool game_cursor;    // the mouse pointer in the game's look (ui/game_cursor.mm); off: the system's arrow
     int mouse_sensitivity;  // percent, 25..400 (runtime/hle/input.c mouse_stick)
     int mouse_sensitivity_y; // independent vertical speed; old mouse_sensitivity files initialize both axes
     bool mouse_invert_x;
     bool mouse_invert_y; // moving the mouse up turns the camera down
+    int snapshot_camera; // percent, 10..200: how fast the stick and the mouse turn Snapshot Mode's camera, on top of their own speeds (#124)
     int stick_camera_x, stick_camera_y; // percent, 25..400; the camera only, never Mario's movement or menus
     bool stick_camera_invert_x, stick_camera_invert_y;
     int sherm_aim_x, sherm_aim_y; // percent, 25..400: Sherm's aim speed per axis (#165), 100 = the game's own
@@ -188,13 +209,15 @@ typedef struct {
                          // (nvn/vulkan/exec.c dq_*; read at start)
     int early_fences;    // 1 on (the default), 0 off: the game goes on once its frame is translated, not
                          // when the GPU has run it (nvn/objects.c nvnSyncWait; ODYSSEY_SYNC_EARLY overrides)
-    int shadow_quality;  // 0 as the Switch, 1 high (2x), 2 ultra (4x): shadow map size (nvn/vulkan/textures.c shadow_factor)
+    int shadow_quality;  // 0 as the Switch, 1 high (2x), 2 ultra (4x), 3 low (0.5x): shadow map size (nvn/vulkan/textures.c shadow_factor)
     int bloom_quality;   // 0 as the Switch, 1 high: the glow images enlarged with a smooth (B-spline) filter instead of
                          // bilinear (maxwell/translate.c bloomUp, set per draw in exec.c stage_set; ODYSSEY_BLOOM_QUALITY)
     int ambient_occlusion;  // 0 off (as the Switch: its levels have none), 1 on: GTAO from the scene's depth, darkening
                             // corners and contact (nvn/vulkan/gtao.c; ODYSSEY_GTAO=0/1)
     int draw_distance;   // 0 as the Switch, 1 high (2x), 2 very high (4x): actors, their detail models and fades
                          // reach farther (runtime/hle/odyssey_draw.c; ODYSSEY_DRAW_DISTANCE=<factor> for tests)
+    int far_anim;  // 0 as the Switch: faraway characters animate in steps; 1 medium: steps start farther and stay
+                   // small; 2 every frame (runtime/hle/odyssey_draw.c odyssey_far_anim_apply; ODYSSEY_FAR_ANIM=0..2)
     bool shader_known_only; // shaders set up ahead only when drawn before (any run): less CPU after a stage loads,
                          // more first-draw builds (exec.c renderer_program_hint; ODYSSEY_PREWARM=3). Off by default.
     bool fast_arrival;   // "Faster kingdom arrival" (menu): the three below together; off: all three off

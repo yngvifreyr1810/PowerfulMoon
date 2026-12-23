@@ -164,6 +164,7 @@ GENARCH  ?= -march=x86-64-v3  # AVX2 + FMA for the lifted FP/SIMD code (simd.h);
 GENFLAGS += -D_FILE_OFFSET_BITS=64 $(GENARCH)
 LDFLAGS  := -fuse-ld=lld -Wl,--stack,16777216 $(if $(DEPS),-L$(DEPS)/lib) -lSDL3 -lavformat -lavcodec -lavutil -lswscale \
             -lvulkan-1 -lwinmm -lole32 -lruntimeobject -lshell32 -lcomdlg32 -luuid -lshaderc_shared -l:libzstd.a -lpdh -lbcrypt -lwinhttp -lwintrust -lcrypt32 -lws2_32 \
+            -lwinpthread -ld3d11 -ldxgi -ldxguid \
             $(if $(CONSOLE),,-Wl$(comma)--subsystem$(comma)windows)  # no console window (log -> SuperOdysseyRecomp.log); CONSOLE=1: one
 BACKEND_SRC := $(wildcard runtime/nvn/vulkan/*.c) $(wildcard runtime/nvn/vulkan/*.cpp)
 BACKEND_OBJ := $(patsubst runtime/%.cpp,$(B)/rt/%.o,$(patsubst runtime/%.c,$(B)/rt/%.o,$(BACKEND_SRC)))
@@ -233,6 +234,9 @@ $(B)/rt/gamelib.o: $(GAMELIB_SRCS) Makefile  # (GAMELIB_ID is computed there)
 PREP_SRCS := runtime/nvn/maxwell/translate.c runtime/nvn/maxwell/shader.h runtime/nvn/vulkan/shaders.c \
              runtime/nvn/vulkan/known_programs.txt
 PREP_ID := $(shell cat $(PREP_SRCS) | tr -d '\015' | (shasum -a 256 2>/dev/null || sha256sum) | cut -c1-12)
+# (1.4.5's sources make the same shaders as 1.4.4's - a Vulkan 1.2 card's target and a test switch changed: they keep its
+# id, so nobody prepares again; void by itself with the next change to these files)
+PREP_ID := $(patsubst bfe8b962175d,38918006d9f5,$(PREP_ID))
 $(B)/rt/nvn/vulkan/device.o: $(PREP_SRCS)
 $(B)/rt/nvn/vulkan/device.o: RTFLAGS += -DPREP_ID='"$(PREP_ID)"'
 # (the same hash labels the game's saved translations - maxwell_translator_stamp: a build's own date and time made every
@@ -270,6 +274,8 @@ $(B)/rt/nvn/smaa_data.o: RTFLAGS += -I$(B)/inc -Ithird_party/smaa/Textures
 $(B)/rt/nvn/vulkan/fsr3_sdk.o: $(wildcard third_party/fsr3_sdk/api/include/*.h) \
     $(wildcard third_party/fsr3_sdk/api/include/vk/*.h) $(wildcard third_party/fsr3_sdk/upscalers/include/*.h)
 $(B)/rt/nvn/vulkan/xess_sdk.o: $(wildcard third_party/xess/include/*.h)
+# the LeiaSR weaver (Windows): Direct3D 11 interop and SEH (__try) around the SR runtime's C++ calls
+$(B)/rt/nvn/vulkan/leiasr.o: RTFLAGS += -fms-extensions
 
 $(B)/rt/%.o: runtime/%.cpp $(RT_HDRS)
 	@mkdir -p $(dir $@)
@@ -814,6 +820,7 @@ dist:
 	mkdir -p "$(DIST)/lang" && cp runtime/ui/lang/*.txt "$(DIST)/lang/"  # (the menu's translations: runtime/ui/i18n.mm)
 	mkdir -p "$(DIST)/data/mods/smoo-plus" && cp data/mods/smoo-plus/*.json "$(DIST)/data/mods/smoo-plus/"  # (the code mods' manifests: runtime/codemod.c codemod_manifest_path)
 	mkdir -p "$(DIST)/fsr2" && cp third_party/fsr2/shaders/* third_party/fsr2/LICENSE.txt "$(DIST)/fsr2/"  # (FSR 2: runtime/nvn/vulkan/fsr2.c)
+	mkdir -p "$(DIST)/fsr31" && cp third_party/fsr31/shaders/* third_party/fsr31/LICENSE.txt "$(DIST)/fsr31/"  # (FSR 3.1: runtime/nvn/vulkan/fsr31.c)
 	cp build/upscalers/*.dll "$(DIST)/"  # (loaded only when chosen in the menu)
 	tools/dist_licenses.sh "$(DIST)"  # (every shipped component's licence and source: licenses/README.txt)
 	PATH="$(CURDIR)/build/deps-win/bin:$$PATH" ldd $(WIN_B)/SuperOdysseyRecomp.exe | awk '(/ucrt64/ || /deps-win/) && !/vulkan-1/ {print $$3}' | \
@@ -839,6 +846,16 @@ $(NSZ_TEST): tests/nsz_test.c runtime/nxpkg.c runtime/nxcrypto.c runtime/nxpkg.h
 .PHONY: test-nsz
 test-nsz: $(NSZ_TEST)
 	$(NSZ_TEST)
+
+# The runtime's AVX-512 functions (runtime/wide512.c) against plain C versions of them: tests/wide512_test.c (skips
+# on a CPU without AVX-512).
+WIDE512_TEST := $(B)/test_wide512$(if $(filter windows,$(PLATFORM)),.exe)
+$(WIDE512_TEST): tests/wide512_test.c runtime/wide512.c runtime/wide512.h runtime/rt.h
+	@mkdir -p $(dir $@)
+	$(CC) -O2 -g -Wall -Wextra -Iruntime $(OSFLAGS) -o $@ tests/wide512_test.c runtime/wide512.c
+.PHONY: test-wide512
+test-wide512: $(WIDE512_TEST)
+	$(WIDE512_TEST)
 
 # Temporal upscaler render-size tests (DLSS / FSR / XeSS scaling ratios and aspect ratio uniformity).
 TEMPORAL_SCALE_TEST := $(B)/test_temporal_scale$(if $(filter windows,$(PLATFORM)),.exe)

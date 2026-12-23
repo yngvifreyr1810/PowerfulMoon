@@ -225,10 +225,10 @@ static bool tex_scalable(const NvnTexture *t) {
 // targets (viewports, copies, size queries), so shadow edges are that much finer. At most 8192 a side. Applies to
 // shadow maps the game creates from then on (it does at each kingdom load).
 static float shadow_factor(void) {
-    static int env = -1;
-    if (env < 0) env = getenv("ODYSSEY_SHADOW_SCALE") ? atoi(getenv("ODYSSEY_SHADOW_SCALE")) : 0;
-    int q = env > 0 ? env : g_settings.shadow_quality == 2 ? 4 : g_settings.shadow_quality == 1 ? 2 : 1;
-    return q >= 4 ? 4.0f : q >= 2 ? 2.0f : 1.0f;
+    static float env = -1.0f;
+    if (env < 0.0f) env = getenv("ODYSSEY_SHADOW_SCALE") ? (float)atof(getenv("ODYSSEY_SHADOW_SCALE")) : 0.0f;
+    if (env > 0.0f) return env >= 4.0f ? 4.0f : env >= 2.0f ? 2.0f : env <= 0.6f ? 0.5f : 1.0f;
+    return g_settings.shadow_quality == 2 ? 4.0f : g_settings.shadow_quality == 1 ? 2.0f : g_settings.shadow_quality == 3 ? 0.5f : 1.0f;
 }
 // Half-size effects (tests): the game draws some effects into half-size (800x450) targets - Sand's dust and sand clouds
 // over a half-size copy of the depth, the Wooded Kingdom's light shafts' source - and lays them over its picture.
@@ -255,7 +255,7 @@ static float tex_factor(const TexBackend *b, const NvnTexture *t, bool y) {
 bool renderer_texture_first_write(NvnTexture *t) {
     TexBackend *b = t ? (TexBackend *)t->backend : NULL;
     uint64_t total_frames = renderer_present_count();
-    if (!b || !b->presented || (b->sx == b->sy) || b->touched_frame == total_frames + 1) return false;
+    if (!b || !b->presented || (b->fx == b->fy) || b->touched_frame == total_frames + 1) return false;
     b->touched_frame = total_frames + 1;
     return true;
 }
@@ -451,13 +451,21 @@ static bool is_snorm_vkfmt(VkFormat vf) {
 
 static void create_image(NvnTexture *t, TexBackend *b) {
     VkFmt mf = fmt_of(t->format);
-    b->sx = b->scalable ? tex_factor(b, t, false) : 1;
-    b->sy = b->scalable ? tex_factor(b, t, true) : 1;
+    b->fx = b->sx = b->scalable ? tex_factor(b, t, false) : 1;
+    b->fy = b->sy = b->scalable ? tex_factor(b, t, true) : 1;
     uint32_t tw = t->width ? t->width : 1, th = t->height ? t->height : 1;
     if (b->scalable) {
         tw = (uint32_t)lroundf(tw * b->sx); th = (uint32_t)lroundf(th * b->sy);
         if (tw < 1) tw = 1;
         if (th < 1) th = 1;
+        // From here on the scale the image really has, so a pass over the whole texture covers exactly the whole image.
+        // With the factor itself a 720x405 target at 0.8531 was a 614x346 image drawn with a 614.25x345.52 viewport: the
+        // game's ambient shading, which blends in its last result at the point it was at, moved a little each frame and
+        // took in the edge no pass had drawn - dark ground growing from the picture's bottom whenever the game changed
+        // its resolution (#352: Cap Kingdom, turning the camera, window 1365x768).
+        static int exact = -1;  // (ODYSSEY_EXACT_SCALE=0: the factor, as before)
+        if (exact < 0) { const char *e = getenv("ODYSSEY_EXACT_SCALE"); exact = !e || !*e || atoi(e) != 0; }
+        if (exact && t->width && t->height) b->sx = (float)tw / t->width, b->sy = (float)th / t->height;
     }
     VkImageType type = VK_IMAGE_TYPE_2D;
     uint32_t layers = 1, depth = 1;
@@ -811,7 +819,7 @@ static TexBackend *tex_backend(NvnTexture *t) {
     TexBackend *b = t->backend;
     if (b) {
         // output resolution changed, or smooth gradients switched on / off (create_image "Banding"): reallocate
-        if ((b->scalable && (b->sx != tex_factor(b, t, false) || b->sy != tex_factor(b, t, true) ||
+        if ((b->scalable && (b->fx != tex_factor(b, t, false) || b->fy != tex_factor(b, t, true) ||
                              (b->debandable && !b->guest_format == (vk_deband() || vk_hdr_picture())))) ||
             (b->hdr_able && b->hdr_window != vk_hdr_picture())) {
             // The old picture goes into the new image, scaled. Most of these targets are drawn anew every frame, but
@@ -830,6 +838,7 @@ static TexBackend *tex_backend(NvnTexture *t) {
             bool blit = keep && old && b->aspect == VK_IMAGE_ASPECT_COLOR_BIT && b->samples <= 1 && b->depth <= 1 &&
                         format_supports(old_format, VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT);
             uint64_t tc0 = !t_prefetch ? SDL_GetTicksNS() : 0;
+            vk_collect_dead();  // (hand completed dead images to the reaper before asking VMA for new memory at a new size)
             destroy_image(b);
             create_image(t, b);
             if (tc0) atomic_fetch_add_explicit(&g_tex_create_ns, SDL_GetTicksNS() - tc0, memory_order_relaxed);
@@ -862,7 +871,7 @@ static TexBackend *tex_backend(NvnTexture *t) {
     if (getenv("ODYSSEY_LOG_DEPTH_TEX") && renderer_format_is_depth(t->format))
         LOG("[tex] depth %ux%ux%u target %u fmt %#x flags %#x samples %u scalable %d\n", t->width, t->height, t->depth,
             t->target, t->format, t->flags, t->samples, b->scalable);
-    if (!b->scalable && tex_shadow_map(t) && shadow_factor() > 1) {
+    if (!b->scalable && tex_shadow_map(t) && shadow_factor() != 1.0f) {
         b->scalable = b->shadow = true;
         static int nlog;
         if (nlog++ < 8) LOG("[res] shadow map %ux%u (%u layers) drawn at %gx\n", t->width, t->height, t->target == 4 ? t->depth : 1,

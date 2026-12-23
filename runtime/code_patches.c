@@ -30,7 +30,6 @@
 #include "codemod.h"
 #include "mods.h"
 #include "rt.h"
-#include "settings.h"
 
 #define MODS_DIR "mods"
 #define MAX_FILES 256
@@ -141,8 +140,6 @@ static void fnv(uint64_t *h, const void *p, size_t n) {
     for (size_t i = 0; i < n; i++) *h = (*h ^ ((const uint8_t *)p)[i]) * 1099511628211ull;
 }
 
-static bool xmem_wanted(void);
-
 const char *code_patches_id(void) {
     static char id[24];
     static bool done;
@@ -166,78 +163,8 @@ const char *code_patches_id(void) {
             used++;
         }
     }
-    if (used && xmem_wanted()) {  // (world_heap_raise may change main: Extended memory on gives another patched main)
-        const char *t = getenv("ODYSSEY_TEST_WORLD_HEAP_MB");
-        fnv(&h, "xmem-world-1", 13);  // (what world_heap_raise does: bump it when that changes)
-        if (t) fnv(&h, t, strlen(t));
-    }
     if (used) snprintf(id, sizeof id, "-p%012llx", (unsigned long long)(h & 0xFFFFFFFFFFFFull));
     return id;
-}
-
-// ---- Extended memory: more room for a kingdom's resources (#279)
-// HD texture packs made for the emulators' 8 GB memory option raise the game's heap (nninitStartup's
-// SetMemoryHeapSize: 6144 MB in HDPacks.com's) and the fixed size of "WorldHeapResource", a kingdom's files (models,
-// textures) - 855 MB (1.0.0) / 830 MB (1.4.1) unmodded, 2627 MB in that pack, whose Peach's Castle still filled it
-// after 5 minutes. With Extended memory on and a patch that raised it, it is raised again here to 4095 MB (the most
-// that instruction, a MOVZ w0 / x0 with LSL 16, can hold), and the game's heap grows by as much (hle/odyssey_memory.c):
-// the heaps between take what their parent has left by themselves. Otherwise main is patched as the mods say.
-// ODYSSEY_TEST_WORLD_HEAP_MB (tests, with a test patch raising it a little on the unmodded game, whose sums below the
-// root heap are 32-bit: keep the whole heap under 4 GB) sets that size instead.
-// Only with a memory patch: nninitStartup's heap size patched too (every such pack does; with it, the sums of the heaps
-// between, 32-bit in the unmodded game, are its own) - a mod that changes WorldHeapResource alone is left as it is.
-static const struct { uint32_t off, vanilla, heap_off, heap_vanilla; } k_world_heap[] = {
-    {0xa6b770, 0x52A6AE00, 0x536f44, 0x52B90000},  // 1.0.0: mov w0, #0x35700000 (sead::ExpHeap::create's size); 3200 MB
-    {0x6a35c4, 0x52A67C00, 0x4e321c, 0x52B86000},  // 1.4.1: mov w0, #0x33e00000; 3120 MB
-};
-static uint64_t g_world_raise;  // bytes WorldHeapResource was raised by here (0: not)
-uint64_t code_patches_world_raise(void) { return g_world_raise; }
-
-static bool xmem_wanted(void) {
-#ifdef __APPLE__
-    return false;  // (not available there: kernel.c kernel_memory_layout_init)
-#else
-    const char *e = getenv("ODYSSEY_EXTENDED_MEMORY");
-    return e && *e ? atoi(e) != 0 : g_settings.extended_memory;
-#endif
-}
-
-static uint64_t movz_w0_value(uint32_t w) {  // MOVZ w0/x0, #imm, LSL 16 -> its value; 0: another instruction
-    return (w & 0x7FE0001F) == 0x52A00000 ? (uint64_t)((w >> 5) & 0xFFFF) << 16 : 0;
-}
-
-static void world_heap_raise(uint8_t *img, size_t size, const uint32_t before[2][2]) {
-    g_world_raise = 0;
-    if (!xmem_wanted()) return;
-    for (int i = 0; i < 2; i++) {
-        uint32_t off = k_world_heap[i].off, now, heap_now;
-        if (before[i][0] != k_world_heap[i].vanilla || before[i][1] != k_world_heap[i].heap_vanilla) continue;  // (not this version's main)
-        memcpy(&now, img + off, 4);
-        memcpy(&heap_now, img + k_world_heap[i].heap_off, 4);
-        uint64_t was = movz_w0_value(now), vanilla = movz_w0_value(k_world_heap[i].vanilla);
-        if (now == k_world_heap[i].vanilla) return;  // (no patch raised it: left as the game has it)
-        if (heap_now == k_world_heap[i].heap_vanilla) {
-            LOG("[code mods] Extended memory: WorldHeapResource's size is patched but not the game's heap: left as the "
-                "patch has it\n");
-            return;
-        }
-        if (was <= vanilla) {
-            LOG("[code mods] Extended memory: WorldHeapResource's size was patched into something else (%08x): left as "
-                "the patch has it\n", now);
-            return;
-        }
-        const char *t = getenv("ODYSSEY_TEST_WORLD_HEAP_MB");
-        uint64_t want = t && *t ? (uint64_t)strtoull(t, NULL, 10) << 20 : 0xFFF00000ull;
-        if (want > 0xFFFF0000ull) want = 0xFFFF0000ull;
-        want &= 0xFFFF0000ull;
-        if (want <= was) return;
-        uint32_t w = 0x52A00000u | (uint32_t)((want >> 16) << 5);  // MOVZ w0, #want>>16, LSL 16
-        memcpy(img + off, &w, 4);
-        g_world_raise = want - was;
-        LOG("[code mods] Extended memory: WorldHeapResource %llu MB -> %llu MB (the game's heap grows by as much)\n",
-            (unsigned long long)(was >> 20), (unsigned long long)(want >> 20));
-        return;
-    }
 }
 
 // ---- reading the patches
@@ -434,12 +361,6 @@ const char *code_patches_main(const char *main_path) {
     }
     if (!ok) { LOG("[code mods] main couldn't be read: no patches\n"); free(img); free(raw); return NULL; }
 
-    uint32_t world_before[2][2] = {{0, 0}, {0, 0}};
-    for (int i = 0; i < 2; i++)
-        if (k_world_heap[i].off + 4 <= size && k_world_heap[i].heap_off + 4 <= size) {
-            memcpy(&world_before[i][0], img + k_world_heap[i].off, 4);
-            memcpy(&world_before[i][1], img + k_world_heap[i].heap_off, 4);
-        }
     static PatchFile files[MAX_FILES];
     int total = 0;
     for (int i = 0; i < mods_count(); i++) {
@@ -470,7 +391,6 @@ const char *code_patches_main(const char *main_path) {
         total += applied;
     }
     if (!total) { free(img); free(raw); return out; }
-    world_heap_raise(img, size, world_before);
 
     char have[160] = "";
     FILE *sf = fopen(stamp_path, "rb");

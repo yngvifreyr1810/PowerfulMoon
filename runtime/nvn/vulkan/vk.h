@@ -52,11 +52,32 @@ typedef struct {
     bool features_depth_clamp;  // depthClamp enabled (exec.c: nvnCommandBufferSetDepthClamp)
     bool feat_fill_non_solid;   // fillModeNonSolid enabled (exec.c: wireframe / recipe_formats_ok)
     bool gpl;  // VK_EXT_graphics_pipeline_library with fast linking: shaders compile per program, pipelines link (exec.c)
-    bool legacy_renderpass;  // classic VkRenderPass + VkFramebuffer instead of vkCmdBeginRendering (Intel Windows drivers older than 31.0.101.2145 / ODYSSEY_VK_RENDERPASS=1)
+    bool legacy_renderpass;  // classic VkRenderPass + VkFramebuffer instead of vkCmdBeginRendering (Intel < 2145 / Vulkan 1.2 / ODYSSEY_VK_RENDERPASS=1)
+    bool vk13;               // Vulkan 1.3+ device (false on Vulkan 1.2 GPUs or ODYSSEY_VK_12=1)
+    bool has_sync2;          // Vulkan 1.3 sync2 or VK_KHR_synchronization2 enabled
+    bool has_dyn_rendering;  // Vulkan 1.3 dynamicRendering or VK_KHR_dynamic_rendering enabled
+    PFN_vkCmdPipelineBarrier2 fn_barrier2;
+    PFN_vkQueueSubmit2 fn_submit2;
+    PFN_vkCmdWriteTimestamp2 fn_timestamp2;
+    PFN_vkCmdBeginRendering fn_begin_rendering;
+    PFN_vkCmdEndRendering fn_end_rendering;
+    // Vulkan 1.2 extended_dynamic_state / extended_dynamic_state2 function pointers (core in 1.3)
+    PFN_vkCmdSetCullModeEXT fn_set_cull_mode;
+    PFN_vkCmdSetFrontFaceEXT fn_set_front_face;
+    PFN_vkCmdSetPrimitiveTopologyEXT fn_set_prim_topo;
+    PFN_vkCmdSetDepthTestEnableEXT fn_set_depth_test;
+    PFN_vkCmdSetDepthWriteEnableEXT fn_set_depth_write;
+    PFN_vkCmdSetDepthCompareOpEXT fn_set_depth_cmp;
+    PFN_vkCmdSetStencilTestEnableEXT fn_set_stencil_test;
+    PFN_vkCmdSetStencilOpEXT fn_set_stencil_op;
+    PFN_vkCmdSetDepthBiasEnableEXT fn_set_depth_bias_en;
+    PFN_vkCmdSetPrimitiveRestartEnableEXT fn_set_prim_restart;
     bool pbin;  // VK_KHR_pipeline_binary: shader libraries saved as data and created from it (exec.c lib_binary_*)
     bool headless;  // the shader preparation's process (device.c vk_headless_init)
     bool cache_control;  // pipelineCreationCacheControl: "only if the driver has it compiled" (exec.c libs_from_cache)
     bool storage_write_without_format;
+    bool viewport_cut; // AMD's Windows driver: viewports end at the whole pixel before their edge (exec.c set_viewport)
+    bool half_floats;  // 16-bit floats and integers in shaders (fsr31.c)
     // Dynamic pipeline states (ODYSSEY_DYN_STATE=0 disables): collapse PipeKey to cut cold-boot/traversal pipelines 5-10x
     bool dyn_poly_mode;     // VK_EXT_extended_dynamic_state3: polygonMode
     bool dyn_depth_clamp;   // VK_EXT_extended_dynamic_state3: depthClampEnable (when features_depth_clamp)
@@ -76,6 +97,9 @@ typedef struct {
     VkFormat ui_format;   // the SDR window format (ImGui draws in it; = sc_format unless the window is HDR)
     bool colorspace_ext;  // VK_EXT_swapchain_colorspace enabled: HDR10 windows can be asked for
     bool sc_hdr;          // the window is HDR10 (PQ, BT.2020): settings hdr and the display offers it
+    bool surf_caps2;      // (Windows) VK_KHR_get_surface_capabilities2 enabled: needed by VK_EXT_full_screen_exclusive
+    bool fse_ext;         // (Windows) VK_EXT_full_screen_exclusive enabled: the swapchain says whether it may go exclusive
+    bool sc_fse;          // the swapchain was made allowing exclusive full screen (window_mode was Exclusive fullscreen)
     VkExtent2D sc_extent;
     uint32_t sc_count;
     VkImage sc_images[8];
@@ -160,7 +184,8 @@ typedef struct TexBackend {
     bool paint_map;         // a paint map the game reads on the CPU (exec.c paint_register_shared)
     uint64_t touched_frame, frame_cleared;
     uint32_t level_gen;
-    float sx, sy;
+    float sx, sy;          // the image's size over the game's texture's (exact: the size is whole pixels)
+    float fx, fy;          // the factor asked for (tex_factor)
     void *pending_rgba;  // host-produced pixels (video) waiting to be uploaded on the render thread
     uint32_t pending_w, pending_h, pending_stride;
     uint8_t astc_bw, astc_bh;  // ASTC without GPU support: decoded to RGBA8 on upload (runtime/nvn/astc.c)
@@ -203,3 +228,40 @@ VkShaderModule vk_builtin_shader(const char *name);  // internal shaders (clear,
 
 // ---- device / window (device.c)
 void vk_save_png(const char *path, const uint8_t *rgba, uint32_t w, uint32_t h);
+// Vulkan 1.2 compatibility dispatchers (core on 1.3, KHR ext or 1.0/1.2 translation on 1.2)
+void vk_cmd_barrier2(VkCommandBuffer cb, const VkDependencyInfo *di);
+VkResult vk_queue_submit2(VkQueue q, uint32_t count, const VkSubmitInfo2 *si, VkFence fence);
+void vk_cmd_write_timestamp2(VkCommandBuffer cb, VkPipelineStageFlags2 stage, VkQueryPool pool, uint32_t query);
+void vk_cmd_begin_rendering(VkCommandBuffer cb, const VkRenderingInfo *ri);
+void vk_cmd_end_rendering(VkCommandBuffer cb);
+VkRenderPass vk_color_render_pass(VkFormat fmt, VkImageLayout layout, VkAttachmentLoadOp load_op);
+void vk_begin_color_pass(VkCommandBuffer cb, VkFormat fmt, VkImageView view, VkImageLayout layout,
+                         VkExtent2D ext, VkAttachmentLoadOp load_op, const float clear[4]);
+void vk_end_color_pass(VkCommandBuffer cb);
+void vk_cmd_set_cull_mode(VkCommandBuffer cb, VkCullModeFlags mode);
+void vk_cmd_set_front_face(VkCommandBuffer cb, VkFrontFace face);
+void vk_cmd_set_prim_topo(VkCommandBuffer cb, VkPrimitiveTopology topo);
+void vk_cmd_set_depth_test(VkCommandBuffer cb, VkBool32 en);
+void vk_cmd_set_depth_write(VkCommandBuffer cb, VkBool32 en);
+void vk_cmd_set_depth_cmp(VkCommandBuffer cb, VkCompareOp op);
+void vk_cmd_set_stencil_test(VkCommandBuffer cb, VkBool32 en);
+void vk_cmd_set_stencil_op(VkCommandBuffer cb, VkStencilFaceFlags face, VkStencilOp fail, VkStencilOp pass, VkStencilOp dfail, VkCompareOp cmp);
+void vk_cmd_set_depth_bias_en(VkCommandBuffer cb, VkBool32 en);
+void vk_cmd_set_prim_restart(VkCommandBuffer cb, VkBool32 en);
+#ifndef VK_NO_COMPAT_MACROS
+#define vkCmdPipelineBarrier2 vk_cmd_barrier2
+#define vkQueueSubmit2 vk_queue_submit2
+#define vkCmdWriteTimestamp2 vk_cmd_write_timestamp2
+#define vkCmdBeginRendering vk_cmd_begin_rendering
+#define vkCmdEndRendering vk_cmd_end_rendering
+#define vkCmdSetCullMode vk_cmd_set_cull_mode
+#define vkCmdSetFrontFace vk_cmd_set_front_face
+#define vkCmdSetPrimitiveTopology vk_cmd_set_prim_topo
+#define vkCmdSetDepthTestEnable vk_cmd_set_depth_test
+#define vkCmdSetDepthWriteEnable vk_cmd_set_depth_write
+#define vkCmdSetDepthCompareOp vk_cmd_set_depth_cmp
+#define vkCmdSetStencilTestEnable vk_cmd_set_stencil_test
+#define vkCmdSetStencilOp vk_cmd_set_stencil_op
+#define vkCmdSetDepthBiasEnable vk_cmd_set_depth_bias_en
+#define vkCmdSetPrimitiveRestartEnable vk_cmd_set_prim_restart
+#endif

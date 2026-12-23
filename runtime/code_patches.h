@@ -16,8 +16,6 @@ const char *code_patches_id(void);
 // The main to build from and load: main_path ("<game>/exefs/main") itself with no patches for this game, else the
 // patched copy beside it (made when missing or out of date). NULL: the patched copy couldn't be made (logged).
 const char *code_patches_main(const char *main_path);
-// Extended memory + a patch that raised WorldHeapResource: how much more it was given (0: none) - the heap grows by it
-uint64_t code_patches_world_raise(void);
 // For the menu: the patch files in a mod's exefs/ folder (mods_get(i)->id's), and of them those for this game's
 // version (main's build id; -1 when main isn't loaded yet). Applied: patches written into main at this start.
 void code_patches_count(const char *mod_id, int *files, int *for_this_game);

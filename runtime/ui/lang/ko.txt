@@ -123,6 +123,15 @@ Compiles the game's shader archives and pipeline states recorded during play at 
 Sound ||| 사운드
 Volume ||| 볼륨
 The game's volume. 100% is the game's own level; above it, louder. ||| 게임의 볼륨입니다. 100%가 게임 자체의 음량이며, 그보다 높으면 더 커집니다.
+Master volume ||| 전체 볼륨
+Music ||| 음악
+Sound effects & voices ||| 효과음과 음성
+The volume of the whole game. Music and sound effects are set on top of it. ||| 게임 전체의 볼륨입니다. 음악과 효과음은 이 값에 더해 조절됩니다.
+The game's music, the title screen and the radio, on top of the master volume. ||| 게임의 음악(타이틀 화면과 라디오 포함)입니다. 전체 볼륨에 더해 조절됩니다.
+Footsteps, menu sounds, hits and characters' voices, on top of the master volume. ||| 발소리, 메뉴 소리, 타격음과 캐릭터 음성입니다. 전체 볼륨에 더해 조절됩니다.
+The volume of the whole game. ||| 게임 전체의 볼륨입니다.
+The game's music: the title screen and the radio, too. ||| 게임의 음악입니다. 타이틀 화면과 라디오도 포함합니다.
+Footsteps, menu sounds, hits and characters' voices. ||| 발소리, 메뉴 소리, 타격음과 캐릭터 음성입니다.
 Reverb ||| 잔향
 The game's echo effect in caves and big rooms. ||| 동굴이나 큰 방에서 나는 게임의 메아리 효과입니다.
 Movie audio ||| 영상 소리
@@ -267,9 +276,15 @@ High (2x) ||| 높음 (2x)
 Ultra (4x) ||| 울트라 (4x)
 Shadow quality ||| 그림자 품질
 Draw distance ||| 표시 거리
+Distant animation ||| 먼 거리 애니메이션
+Smooth ||| 부드럽게
+How often characters farther away get a new pose. The game animates them in steps by their distance (every 2nd to every 15th frame: the citizens of New Donk City walk in jerks). Medium: smooth twice as far, then every 2nd to 4th frame. Smooth: every character every frame. No clear cost was measured in New Donk City (Draw distance Very high, the same spot: 59 FPS with Switch, 58 with Smooth). Switch: as on the Switch. Changes at once. ||| 멀리 있는 캐릭터가 새 포즈를 얼마나 자주 받는지 정합니다. 게임은 거리에 따라 캐릭터를 끊어서 움직입니다(2프레임마다에서 15프레임마다까지: 뉴 동크 시티의 시민들이 뚝뚝 끊기며 걷습니다). 보통: 두 배 먼 곳까지 부드럽게, 그 너머는 2~4프레임마다. 부드럽게: 모든 캐릭터가 매 프레임. 뉴 동크 시티에서 뚜렷한 비용은 측정되지 않았습니다(표시 거리 매우 높음, 같은 장소: Switch 59 FPS, 부드럽게 58 FPS). Switch: Switch와 같음. 즉시 바뀝니다.
+How smoothly characters farther away move (the game animates them in steps). ||| 멀리 있는 캐릭터가 얼마나 부드럽게 움직이는지(게임은 끊어서 움직입니다).
+Switch (the default, as on the Switch). Medium or Smooth for smoothly walking crowds; no clear cost was measured. ||| Switch(기본값, Switch와 같음). 군중이 부드럽게 걷게 하려면 보통 또는 부드럽게; 뚜렷한 비용은 측정되지 않았습니다.
 Very high ||| 매우 높음
 Enemies, coins, characters and other objects appear from farther away, and models switch to their simpler versions and fade out farther away. High: twice the Switch's distances, Very high: four times. Faraway objects then also keep moving, as they do near you. Costs CPU and GPU time in large kingdoms. Very high is heavy: in New Donk City it halved the frame rate on a fast PC (120 to about 60 FPS); High costs nothing there. The landscape itself is unchanged. Switch: as on the Switch. Changes at once. ||| 적, 코인, 캐릭터 등의 오브젝트가 더 먼 곳에서부터 보이고, 모델이 더 멀리에서 단순한 버전으로 바뀌거나 사라집니다. 높음: Switch 거리의 2배, 매우 높음: 4배. 먼 곳의 오브젝트도 가까이 있을 때처럼 계속 움직입니다. 큰 왕국에서 CPU와 GPU 시간을 더 씁니다. 매우 높음은 무겁습니다: 뉴 동크 시티에서 빠른 PC의 프레임 레이트가 절반이 되었습니다(120에서 약 60 FPS); 높음은 그곳에서 비용이 없었습니다. 지형 자체는 바뀌지 않습니다. Switch: Switch와 같음. 바로 적용됩니다.
-Draws the game's shadow maps at 2x or 4x their size: sharper, steadier shadow edges without the stair steps. Costs some GPU time and video memory (Ultra: about 300 MB more). Switch: as on the Switch. Applies from the next area loaded. ||| 게임의 그림자 맵을 2배 또는 4배 크기로 그립니다: 계단 현상 없이 더 선명하고 안정적인 그림자 가장자리. GPU 시간과 비디오 메모리를 조금 더 씁니다(울트라: 약 300 MB 추가). Switch: Switch와 같음. 다음에 불러오는 지역부터 적용됩니다.
+Low (0.5x) ||| 낮음 (0.5x)
+Draws the game's shadow maps at half, 2x or 4x their size. Low: less GPU time for integrated and older graphics, with rougher shadow edges. High / Ultra: sharper, steadier shadow edges without the stair steps, for some GPU time and video memory (Ultra: about 300 MB more). Switch: as on the Switch. Applies from the next area loaded. ||| 게임의 그림자 맵을 절반, 2배 또는 4배 크기로 그립니다. 낮음: 내장 그래픽과 오래된 그래픽 카드를 위해 GPU 시간을 줄이며, 그림자 가장자리가 더 거칠어집니다. 높음 / 울트라: 계단 현상 없이 더 선명하고 안정적인 그림자 가장자리, GPU 시간과 비디오 메모리를 조금 더 씁니다(울트라: 약 300 MB 추가). Switch: Switch와 같음. 다음에 불러오는 지역부터 적용됩니다.
 Above 60, the game draws that many frames per second, each a real frame showing Mario, the camera and the world where they are at that moment (no generated in-between images); gameplay itself - physics, enemies, timers - keeps the game's own 60 steps a second, as it was made. Choose your display's refresh rate or a divisor of it (a 144 Hz screen: 72 or 144), and a PC that can draw that fast - 60 FPS on a 144 Hz screen can't be smooth: frames alternate 2 and 3 refreshes (a judder no VSync setting removes; G-Sync / FreeSync does). Match display picks that rate for you. 60 FPS matches the Switch and uses the least power. Changes at once. ||| 60을 넘으면 게임이 초당 그만큼의 프레임을 그립니다. 각 프레임은 그 순간의 마리오, 카메라, 세계를 보여 주는 실제 프레임입니다(생성된 중간 이미지 없음). 물리, 적, 타이머 등 게임 진행 자체는 원래대로 초당 60단계를 유지합니다. 화면 주사율이나 그 약수(144Hz 화면: 72 또는 144)를 고르고, 그만큼 빠르게 그릴 수 있는 PC가 필요합니다 - 144Hz 화면에서 60 FPS는 부드러울 수 없습니다: 프레임이 2번과 3번 주사를 번갈아 차지합니다(VSync로는 없앨 수 없는 끊김, G-Sync / FreeSync로는 없어짐). '디스플레이에 맞춤'이 그 값을 골라 줍니다. 60 FPS는 Switch와 같고 전력을 가장 적게 씁니다. 바로 바뀝니다.
 Early frame hand-off ||| 빠른 프레임 전달
 On: the game starts its next frame as soon as this one is handed to the graphics card, instead of waiting for the card to finish it - the game and the drawing run side by side. Busy places at high frame rates: about 10-15% more FPS (132 -> 148 on average at 240 FPS). If you see flickering or broken geometry, set it to Off. Auto: off on Windows for now. ||| 켜기: 그래픽 카드가 이번 프레임을 끝낼 때까지 기다리지 않고, 프레임을 넘기자마자 게임이 다음 프레임을 시작합니다 - 게임과 그리기가 나란히 진행됩니다. 높은 프레임 레이트의 복잡한 장소: FPS가 약 10-15% 올라갑니다(240 FPS 설정에서 평균 132 -> 148). 깜빡임이나 깨진 지오메트리가 보이면 끄기로 하세요. 자동: 지금은 Windows에서 꺼짐.
@@ -283,7 +298,7 @@ connected ||| 연결됨
 No controller connected  (%s button names shown) ||| 연결된 컨트롤러 없음  (%s 버튼 이름 표시)
 Cappy controller ||| 캐피 컨트롤러
 Not assigned ||| 지정 안 함
-Choose Two Players in the game's title or pause menu: a second controller becomes Cappy's by itself, and so does the only controller while Mario plays on the keyboard. Or pick Cappy's controller here. While Cappy sits on Mario's head, his jump button makes Mario jump; his throw button sends him flying. Cappy has no motion controls yet. The choice lasts for this session. ||| 게임의 타이틀 메뉴나 일시 정지 메뉴에서 2인 플레이를 고르세요. 두 번째 컨트롤러가 자동으로 캐피의 컨트롤러가 되고, 마리오를 키보드로 조작 중이면 하나뿐인 컨트롤러도 캐피의 것이 됩니다. 여기에서 직접 고를 수도 있습니다. 캐피가 마리오의 머리 위에 있는 동안에는 캐피의 점프 버튼으로 마리오가 점프하고, 던지기 버튼을 누르면 캐피가 날아갑니다. 캐피의 모션 조작은 아직 지원하지 않습니다. 선택은 이번 실행 동안만 유지됩니다.
+Choose Two Players in the game's title or pause menu: a second controller becomes Cappy's by itself, and so does the only controller while Mario plays on the keyboard. Or pick Cappy's controller here. While Cappy sits on Mario's head, his jump button makes Mario jump; his throw button sends him flying. Shaking his controller works as Mario's does. The choice lasts for this session. ||| 게임의 타이틀 메뉴나 일시 정지 메뉴에서 2인 플레이를 고르세요. 두 번째 컨트롤러가 자동으로 캐피의 컨트롤러가 되고, 마리오를 키보드로 조작 중이면 하나뿐인 컨트롤러도 캐피의 것이 됩니다. 여기에서 직접 고를 수도 있습니다. 캐피가 마리오의 머리 위에 있는 동안에는 캐피의 점프 버튼으로 마리오가 점프하고, 던지기 버튼을 누르면 캐피가 날아갑니다. 캐피의 컨트롤러를 흔들면 마리오의 것과 똑같이 작동합니다. 선택은 이번 실행 동안만 유지됩니다.
 Select a binding, then press the new button, key, mouse button or wheel. Esc (or 5 seconds) cancels. A button that's already in use swaps with the old one. ||| 바꿀 항목을 고른 다음 새 버튼, 키, 마우스 버튼 또는 휠을 누르세요. Esc(또는 5초)로 취소합니다. 이미 쓰는 버튼은 기존 것과 서로 바뀝니다.
 Controller bindings reset to the defaults. ||| 컨트롤러 설정을 기본값으로 되돌렸습니다.
 Keyboard bindings reset to the defaults. ||| 키보드 설정을 기본값으로 되돌렸습니다.
@@ -459,6 +474,8 @@ Move ||| 이동
 Settings ||| 설정
 YOUR SETTINGS ||| 내 설정
 Version ||| 버전
+Game-style mouse pointer ||| 게임 스타일 마우스 포인터
+The mouse pointer in the game's look: red with a white edge, and the menus' cap beside it. Off: the system's own arrow. ||| 게임의 느낌에 맞춘 마우스 포인터입니다. 흰 테두리의 빨간색이며 옆에 메뉴의 모자가 있습니다. 끄면 시스템 기본 화살표를 사용합니다.
 Mouse in menus ||| 메뉴에서 마우스
 In the game's own menus (title, file select, pause menu, shops, dialogue, the map): left click or Enter confirms (A), right click, Esc or the mouse's Back button goes back (B), the wheel moves up and down (on the map it zooms). These are the same whatever the buttons are bound to for play. On the map, click a place to travel there, or hold the left button and drag to move the map. Not while you play. ||| 게임 자체 메뉴(타이틀, 파일 선택, 일시 정지 메뉴, 상점, 대화, 지도)에서: 왼쪽 클릭이나 Enter는 확인(A), 오른쪽 클릭, Esc나 마우스의 뒤로 버튼은 뒤로(B), 휠은 위아래로 이동합니다(지도에서는 확대/축소). 플레이용 버튼 지정과 관계없이 항상 같습니다. 지도에서는 장소를 클릭하면 그곳으로 이동하고, 왼쪽 버튼을 누른 채 끌면 지도가 움직입니다. 플레이 중에는 동작하지 않습니다.
 HUD and menu quality ||| HUD 및 메뉴 품질
@@ -612,7 +629,7 @@ How much of a full tilt the right stick's end gives. Above 100% a full tilt come
 How much of the world the camera shows. 100%: as on the Switch. Higher: a wider view (the camera itself stays where it is), which can help on large or ultrawide screens and with motion sickness. Every camera - play, cutscenes, Snapshot Mode. Changes at once. ||| 카메라가 보여 주는 세계의 범위입니다. 100%: Switch와 같음. 높게: 더 넓은 시야 (카메라 위치는 그대로) - 큰 화면이나 울트라와이드 화면, 멀미에 도움이 될 수 있습니다. 모든 카메라 - 플레이, 컷신, 스냅샷 모드. 바로 바뀝니다.
 How sharp the 3D image is - each choice shows the size it renders at in this window and picture shape. Shown as your screen's resolution: that resolution (at least the Switch's 1600 x 900). 100% (the default): exactly your screen's pixels (Steam Deck: 1280 x 800). 75% / 50% / 25%: a share of the display, for slower machines; the fixed sizes render at exactly that, above the screen's for a sharper picture (supersampling). ||| 3D 화면의 선명도입니다 - 각 선택지는 이 창과 화면 비율에서 렌더링되는 크기를 보여 줍니다. 화면 해상도로 표시된 것: 그 해상도 (최소 Switch의 1600 x 900). 100% (기본값): 화면의 픽셀 그대로 (Steam Deck: 1280 x 800). 75% / 50% / 25%: 디스플레이의 일부, 느린 기기용. 고정 크기는 정확히 그 크기로 렌더링하며, 화면보다 크면 더 선명한 화면이 됩니다 (슈퍼샘플링).
 How strong the controller's rumble is. ||| 컨트롤러 진동의 세기입니다.
-How the picture is upscaled to the window. Off: the game renders plainly at the internal resolution and is scaled with plain bilinear filtering. AMD FSR 1: edge-aware upscaling and sharpening of each frame - set Internal resolution below your screen's (75% for example). AMD FSR 2: temporal upscaling and anti-aliasing - the game renders fewer pixels and FSR 2 rebuilds the picture at the display resolution from several frames, sharper than a plain upscale. Changes during play. ||| 화면을 창 크기로 업스케일하는 방식입니다. 꺼짐: 게임이 내부 해상도로 그대로 렌더링되고 일반 쌍선형 필터로 확대됩니다. AMD FSR 1: 프레임마다 가장자리를 고려한 업스케일과 선명화 - 내부 해상도를 화면보다 낮게 설정하세요 (예: 75%). AMD FSR 2: 시간적 업스케일과 안티앨리어싱 - 게임은 더 적은 픽셀을 렌더링하고 FSR 2가 여러 프레임으로 디스플레이 해상도의 화면을 다시 만들어, 일반 확대보다 선명합니다. 플레이 중에 바뀝니다.
+How the picture is upscaled to the window. Off: the game renders plainly at the internal resolution and is scaled with plain bilinear filtering. AMD FSR 1: edge-aware upscaling and sharpening of each frame - set Internal resolution below your screen's (75% for example). AMD FSR 2 and 3.1: temporal upscaling and anti-aliasing - the game renders fewer pixels and FSR rebuilds the picture at the display resolution from several frames, sharper than a plain upscale. FSR 3.1 is the newer one: steadier, with less ghosting. Changes during play. ||| 화면을 창 크기로 업스케일하는 방식입니다. 꺼짐: 게임이 내부 해상도로 그대로 렌더링되고 일반 쌍선형 필터로 확대됩니다. AMD FSR 1: 프레임마다 가장자리를 고려한 업스케일과 선명화 - 내부 해상도를 화면보다 낮게 설정하세요 (예: 75%). AMD FSR 2와 3.1: 시간적 업스케일과 안티앨리어싱 - 게임은 더 적은 픽셀을 렌더링하고 FSR이 여러 프레임으로 디스플레이 해상도의 화면을 다시 만들어, 일반 확대보다 선명합니다. FSR 3.1이 더 새로운 방식으로, 더 안정적이고 잔상이 적습니다. 플레이 중에 바뀝니다.
 If a motion move goes the wrong way on your controller: X turns tilting forward / back the other way round. ||| 컨트롤러의 모션 동작이 반대로 움직인다면: X는 앞뒤 기울기를 반대로 바꿉니다.
 If a motion move goes the wrong way on your controller: Y turns turning left / right the other way round. ||| 컨트롤러의 모션 동작이 반대로 움직인다면: Y는 좌우 회전을 반대로 바꿉니다.
 Installed ||| 설치됨
@@ -760,3 +777,40 @@ Dark mode ||| 다크 모드
 Shows this menu and the start page in dark colours. The PC Settings page in the game's own Options stays light, like the game's pages. Changes at once. ||| 이 메뉴와 시작 화면을 어두운 색으로 표시합니다. 게임 자체 옵션의 PC Settings 페이지는 게임 화면처럼 밝게 유지됩니다. 바로 적용됩니다.
 Dark colours for this menu and the start page. ||| 이 메뉴와 시작 화면의 어두운 색.
 Off (the default). On if the light page is too bright for you. ||| 끔(기본값). 밝은 화면이 너무 눈부시면 켜세요.
+Extended memory ||| 확장 메모리
+For HD texture packs. On: the game gets up to 8 GB of memory instead of the Switch's 3.25 GB (6 GB on a PC with less than 12 GB of RAM), and its models and textures get most of it - with or without the pack's own memory patch. Without it, a big pack stops the game with a memory error. On Linux it can lower the frame rate a lot in busy places, so turn it on only for a pack that needs it. Off (the default): as on the Switch. Applies at the next start. ||| HD 텍스처 팩용입니다. 켜기: 게임이 Switch의 3.25GB 대신 최대 8GB의 메모리를 받으며(RAM이 12GB 미만인 PC에서는 6GB), 팩에 메모리 패치가 있든 없든 모델과 텍스처가 그 대부분을 사용합니다. 이 설정이 없으면 큰 팩은 메모리 오류로 게임을 멈춥니다. Linux에서는 복잡한 장소에서 프레임 속도가 크게 떨어질 수 있으므로 필요한 팩에만 켜세요. 끄기(기본값): Switch와 같습니다. 다음 시작부터 적용됩니다.
+Lets the game use up to 8 GB of memory instead of the Switch's 3.25 GB (applies at the next start). ||| 게임이 Switch의 3.25GB 대신 최대 8GB의 메모리를 쓸 수 있게 합니다(다음 시작부터 적용).
+Tutorial videos ||| 튜토리얼 영상
+The game's tutorial videos in the lower-right corner, such as a new move when it first appears. Off: they are not drawn; the game's tutorial text and button prompts stay. Changes at once. ||| 오른쪽 아래에 나오는 게임의 튜토리얼 영상입니다(새 동작이 처음 나올 때 등). 끄기: 그리지 않으며, 게임의 튜토리얼 문구와 버튼 안내는 그대로 유지됩니다. 바로 적용됩니다.
+The game's tutorial videos in the lower-right corner, such as a new move when it first appears. ||| 오른쪽 아래에 나오는 게임의 튜토리얼 영상입니다(새 동작이 처음 나올 때 등).
+On (the default). Off hides the video; the game's tutorial text and button prompts stay. ||| 켜기(기본값). 끄면 영상이 숨겨지고 게임의 튜토리얼 문구와 버튼 안내는 남습니다.
+Snapshot Mode camera speed ||| 스냅샷 모드 카메라 속도
+How fast the right stick and the mouse turn the camera in Snapshot Mode, on top of their own speeds: the game's camera sensitivity doesn't count there. Lower to line up a picture. Changes at once. ||| 스냅샷 모드에서 오른쪽 스틱과 마우스가 카메라를 돌리는 속도입니다. 각각의 속도에 더해 적용되며, 게임의 카메라 감도는 이 모드에 영향을 주지 않습니다. 구도를 맞추려면 낮추세요. 바로 적용됩니다.
+How fast the camera turns while you take a picture. ||| 사진을 찍을 때 카메라가 도는 속도입니다.
+100% (the default). 30-50% to line up pictures. ||| 100%(기본값). 구도를 맞추려면 30-50%.
+Delete, or None next to the binding, leaves it without a button or key. ||| Delete 키나 설정 옆의 '없음'을 누르면 버튼이나 키 없이 둡니다.
+Off (the default). On with an HD texture pack. ||| 끄기(기본값). HD 텍스처 팩을 쓸 때 켜세요.
+Buttons and keys ||| 버튼과 키
+Press it now... ||| 지금 누르세요...
+3D display ||| 3D 디스플레이
+Stereoscopic 3D: the scene drawn once for each eye, for a 3D screen, TV or projector. ||| 입체 3D: 3D 화면, TV 또는 프로젝터용으로 장면을 양쪽 눈에 한 번씩 그립니다.
+Off (the default) without a 3D display. It is about twice the work for the graphics card. ||| 3D 디스플레이가 없으면 끔(기본값). 그래픽 카드의 작업량이 약 두 배가 됩니다.
+3D depth ||| 3D 깊이
+How strong the 3D effect is. ||| 3D 효과의 세기입니다.
+1.5% (the default) on a monitor, 2-3% on a TV across the room. ||| 모니터는 1.5%(기본값), 멀리 있는 TV는 2-3%.
+Auto convergence ||| 자동 수렴
+Keeps what the camera looks at at the depth of the screen, also in cutscenes. ||| 컷신에서도 카메라가 보는 대상을 화면 깊이에 맞춥니다.
+Screen depth ||| 화면 깊이
+Moves the whole picture nearer or farther than the screen (with Auto convergence). ||| 화면 전체를 화면보다 가깝게 또는 멀게 옮깁니다(자동 수렴 사용 시).
+100% (the default): Mario at the screen. ||| 100%(기본값): 마리오가 화면 위치에 있습니다.
+Screen distance ||| 화면 거리
+How far away the depth of the screen is when Auto convergence is off. ||| 자동 수렴이 꺼져 있을 때 화면 깊이까지의 거리입니다.
+1000 (the default). ||| 1000(기본값).
+3D at the full frame rate ||| 전체 프레임 속도로 3D 표시
+A 3D picture for every frame instead of every second one. ||| 두 프레임마다가 아니라 모든 프레임에 3D 화면을 만듭니다.
+Off (the default) for a steady rate. On with a fast PC. ||| 안정적인 속도를 위해 끔(기본값). 빠른 PC에서는 켬.
+Swap eyes ||| 좌우 눈 바꾸기
+Exchanges the left and the right picture. ||| 왼쪽과 오른쪽 화면을 서로 바꿉니다.
+Off (the default). On if far things look nearer than close ones. ||| 끔(기본값). 먼 것이 가까운 것보다 앞에 보이면 켜세요.
+Side by side ||| 좌우 나란히
+Over / under ||| 위아래

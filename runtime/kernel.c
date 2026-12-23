@@ -147,7 +147,10 @@ void kernel_memory_layout_init(bool setting) {
     done = true;
     const char *e = getenv("ODYSSEY_EXTENDED_MEMORY");
     bool want = e && *e ? atoi(e) != 0 : setting;
-    if (!want) return;
+    if (!want) {
+        plat_extend_guest(GUEST_RESERVE_LO, GUEST_HI, GUEST_HI);  // (the range held for it: given back)
+        return;
+    }
     if (!plat_extend_guest(GUEST_RESERVE_LO, GUEST_HI, GUEST_HI_EXTENDED)) {
 #ifdef __APPLE__
         LOG("[kernel] Extended memory isn't available on macOS: the game's heap stays at most %llu MB\n",

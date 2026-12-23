@@ -30,6 +30,7 @@ VkResult vk_fg_swapchain(const VkSwapchainCreateInfoKHR *ci, VkSwapchainKHR *sc)
 void vk_fg_teardown(VkSwapchainKHR *sc);  // back to a plain swapchain (*sc: none; the caller creates one)
 VkResult vk_fg_get_images(VkSwapchainKHR sc, uint32_t *n, VkImage *images);
 VkResult vk_fg_acquire(VkSwapchainKHR sc, VkSemaphore sem, uint32_t *image);
+void vk_fg_set_hdr_metadata(VkSwapchainKHR sc, const VkHdrMetadataEXT *meta);
 VkResult vk_fg_present(VkQueue q, const VkPresentInfoKHR *pi);  // (queue lock held)
 void vk_fg_prepare(VkCommandBuffer cb, const FgFrame *f);
 void vk_fg_wait(void);  // its presents done (before vkDeviceWaitIdle)

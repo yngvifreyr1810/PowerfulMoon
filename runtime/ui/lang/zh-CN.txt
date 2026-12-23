@@ -123,6 +123,15 @@ Compiles the game's shader archives and pipeline states recorded during play at 
 Sound ||| 声音
 Volume ||| 音量
 The game's volume. 100% is the game's own level; above it, louder. ||| 游戏音量。100% 为游戏本身的水准；更高则更响。
+Master volume ||| 总音量
+Music ||| 音乐
+Sound effects & voices ||| 音效和语音
+The volume of the whole game. Music and sound effects are set on top of it. ||| 整个游戏的音量。音乐和音效在此基础上调节。
+The game's music, the title screen and the radio, on top of the master volume. ||| 游戏音乐，包括标题画面和收音机。在总音量基础上调节。
+Footsteps, menu sounds, hits and characters' voices, on top of the master volume. ||| 脚步声、菜单声音、击中声和角色语音。在总音量基础上调节。
+The volume of the whole game. ||| 整个游戏的音量。
+The game's music: the title screen and the radio, too. ||| 游戏音乐：标题画面和收音机也包括在内。
+Footsteps, menu sounds, hits and characters' voices. ||| 脚步声、菜单声音、击中声和角色语音。
 Reverb ||| 混响
 The game's echo effect in caves and big rooms. ||| 游戏在洞穴和大厅中的回声效果。
 Movie audio ||| 视频音频
@@ -234,6 +243,7 @@ Rendering at %.0f x %.0f. ||| 正在以 %.0f x %.0f 渲染。
 Your screen's resolution lets the temporal upscaler choose its usual input size. A fixed resolution overrides that size. At or above the display resolution, upscaling is bypassed. Native AA/DLAA applies at equal sizes. ||| 屏幕分辨率允许时间性超分器自行选择惯用的输入尺寸。固定分辨率会覆盖该尺寸。达到或超过显示分辨率时，超分将被跳过。尺寸相同时启用原生 AA/DLAA。
 Smooths jagged edges of the game image before it is scaled to the window. SMAA: finds the edges and blends only along them, so textures stay sharp (the better look). FXAA: one quick pass that softens every high-contrast edge - the lightest on the GPU, a little softer. Most useful at a lower internal resolution. (MSAA isn't offered: the game lights its scene in several full-screen passes after the geometry, where MSAA has nothing to work on - a higher internal resolution, 2x and up, is the supersampling that works.) ||| 在游戏画面缩放到窗口之前平滑锯齿边缘。SMAA：检测边缘并仅沿边缘混合，纹理保持清晰（效果更好）。FXAA：一遍快速处理，柔化所有高对比度边缘——GPU 负担最轻，画面稍柔。在较低内部分辨率下最为有用。（不提供 MSAA：游戏在几何体绘制之后通过多遍全屏处理进行场景光照，MSAA 在其中无处发挥——更高的内部分辨率（2x 及以上）才是有效的超采样手段。）
 How the picture is upscaled to the window. Off: the game renders plainly at the internal resolution and is scaled with plain bilinear filtering. AMD FSR 1: edge-aware upscaling and sharpening of each frame - set Internal resolution below your screen's (75% for example); at your screen's resolution there is nothing to scale. NVIDIA DLSS, AMD FSR 2 / 3.1 / 4 and Intel XeSS: temporal upscaling and anti-aliasing from several frames - sharper at a lower internal resolution, needing the GPU and driver for it. Each keeps its own mode and sharpening settings. Changes during play. ||| 画面如何放大到窗口。关：游戏直接以内部分辨率渲染，并以普通双线性过滤缩放。AMD FSR 1：基于边缘的逐帧放大与锐化——请将内部分辨率设为低于屏幕（例如 75%）；达到屏幕分辨率时无需放大。NVIDIA DLSS、AMD FSR 2 / 3.1 / 4 和 Intel XeSS：基于多帧的时间性超分与抗锯齿——在较低内部分辨率下更清晰，需要相应的 GPU 和驱动支持。各项各自保存模式和锐化设置。游戏运行中生效。
+How the picture is upscaled to the window. Off: the game renders plainly at the internal resolution and is scaled with plain bilinear filtering. AMD FSR 1: edge-aware upscaling and sharpening of each frame - set Internal resolution below your screen's (75% for example). AMD FSR 2 and 3.1: temporal upscaling and anti-aliasing - the game renders fewer pixels and FSR rebuilds the picture at the display resolution from several frames, sharper than a plain upscale. FSR 3.1 is the newer one: steadier, with less ghosting. Changes during play. ||| 画面如何放大到窗口。关：游戏直接以内部分辨率渲染，并以普通双线性过滤缩放。AMD FSR 1：基于边缘的逐帧放大与锐化——请将内部分辨率设为低于屏幕（例如 75%）。AMD FSR 2 和 3.1：时间性超分与抗锯齿——游戏渲染较少的像素，由 FSR 根据多帧以显示分辨率重建画面，比普通放大更清晰。FSR 3.1 是较新的版本：更稳定，残影更少。游戏运行中生效。
 AMD FSR 4 (Beta) ||| AMD FSR 4 (测试版)
 Not available on this PC (greyed out): ||| 在这台电脑上不可用（显示为灰色）：
 Low latency (NVIDIA Reflex) ||| 低延迟 (NVIDIA Reflex)
@@ -247,9 +257,15 @@ High (2x) ||| 高 (2x)
 Ultra (4x) ||| 超高 (4x)
 Shadow quality ||| 阴影质量
 Draw distance ||| 视距
+Distant animation ||| 远处动画
+Smooth ||| 流畅
+How often characters farther away get a new pose. The game animates them in steps by their distance (every 2nd to every 15th frame: the citizens of New Donk City walk in jerks). Medium: smooth twice as far, then every 2nd to 4th frame. Smooth: every character every frame. No clear cost was measured in New Donk City (Draw distance Very high, the same spot: 59 FPS with Switch, 58 with Smooth). Switch: as on the Switch. Changes at once. ||| 远处角色多久获得一次新姿势。游戏按距离分步播放他们的动画（每 2 帧到每 15 帧一次：New Donk City 的市民走路一顿一顿的）。中：两倍距离内流畅，更远处每 2 到 4 帧一次。流畅：所有角色每帧都更新。在 New Donk City 中未测出明显开销（视距超高，同一位置：Switch 59 FPS，流畅 58 FPS）。Switch：与 Switch 相同。立即生效。
+How smoothly characters farther away move (the game animates them in steps). ||| 远处角色移动得多流畅（游戏分步播放他们的动画）。
+Switch (the default, as on the Switch). Medium or Smooth for smoothly walking crowds; no clear cost was measured. ||| Switch（默认，与 Switch 相同）。想让人群走得流畅可选中或流畅；未测出明显开销。
 Very high ||| 超高
 Enemies, coins, characters and other objects appear from farther away, and models switch to their simpler versions and fade out farther away. High: twice the Switch's distances, Very high: four times. Faraway objects then also keep moving, as they do near you. Costs CPU and GPU time in large kingdoms. Very high is heavy: in New Donk City it halved the frame rate on a fast PC (120 to about 60 FPS); High costs nothing there. The landscape itself is unchanged. Switch: as on the Switch. Changes at once. ||| 敌人、金币、角色和其他物体从更远处出现，模型在更远处才切换为简化版本并淡出。高：为 Switch 视距的两倍，超高：四倍。远处物体也会像近处一样保持移动。在大型国度中消耗 CPU 和 GPU 时间。超高非常吃性能：在 New Donk City 中，快速 PC 上的帧率减半（120 到约 60 FPS）；高的开销则可以忽略。地形本身不变。Switch：与 Switch 相同。立即生效。
-Draws the game's shadow maps at 2x or 4x their size: sharper, steadier shadow edges without the stair steps. Costs some GPU time and video memory (Ultra: about 300 MB more). Switch: as on the Switch. Applies from the next area loaded. ||| 以 2 倍或 4 倍尺寸绘制游戏的阴影贴图：阴影边缘更锐利、更稳定，没有阶梯感。消耗一些 GPU 时间和显存（超高：约多占 300 MB）。Switch：与 Switch 相同。从下一个加载的场景起生效。
+Low (0.5x) ||| 低 (0.5x)
+Draws the game's shadow maps at half, 2x or 4x their size. Low: less GPU time for integrated and older graphics, with rougher shadow edges. High / Ultra: sharper, steadier shadow edges without the stair steps, for some GPU time and video memory (Ultra: about 300 MB more). Switch: as on the Switch. Applies from the next area loaded. ||| 以一半、2 倍或 4 倍尺寸绘制游戏的阴影贴图。低：为核显和较旧的显卡减少 GPU 时间，阴影边缘较粗糙。高 / 超高：阴影边缘更锐利、更稳定，没有阶梯感，消耗一些 GPU 时间和显存（超高：约多占 300 MB）。Switch：与 Switch 相同。从下一个加载的场景起生效。
 Above 60, the game draws that many frames per second, each a real frame showing Mario, the camera and the world where they are at that moment (no generated in-between images); gameplay itself - physics, enemies, timers - keeps the game's own 60 steps a second, as it was made. Choose your display's refresh rate or a divisor of it (a 144 Hz screen: 72 or 144), and a PC that can draw that fast - 60 FPS on a 144 Hz screen can't be smooth: frames alternate 2 and 3 refreshes (a judder no VSync setting removes; G-Sync / FreeSync does). Match display picks that rate for you. 60 FPS matches the Switch and uses the least power. Changes at once. ||| 高于 60 时，游戏每秒绘制相应数量的帧，每一帧都是显示 Mario、镜头和世界当时状态的真实画面（不生成中间图像）；游戏玩法本身——物理、敌人、计时器——仍按原设计保持每秒 60 步。请选择显示器的刷新率或其约数（144 Hz 屏幕：72 或 144），并确保 PC 能画得这么快——144 Hz 屏幕上的 60 FPS 无法流畅：各帧交替持续 2 次和 3 次刷新（任何垂直同步设置都无法消除的抖动感；G-Sync / FreeSync 可以）。匹配显示器会自动为您选择合适的帧率。60 FPS 与 Switch 相同且功耗最低。立即生效。
 Early frame hand-off ||| 提前交帧
 On: the game starts its next frame as soon as this one is handed to the graphics card, instead of waiting for the card to finish it - the game and the drawing run side by side. Busy places at high frame rates: about 10-15% more FPS (132 -> 148 on average at 240 FPS). If you see flickering or broken geometry, set it to Off. Auto: off on Windows for now. ||| 开：这一帧提交给显卡后游戏立即开始下一帧，而不等待显卡画完——游戏逻辑与绘制并行运行。高帧率下的复杂场景：约多出 10-15% 的 FPS（240 FPS 下平均从 132 提升到 148）。如果出现闪烁或几何体破损，请设为关。自动：目前在 Windows 上为关。
@@ -276,7 +292,7 @@ connected ||| 已连接
 No controller connected  (%s button names shown) ||| 未连接控制器（显示 %s 按键名）
 Cappy controller ||| Cappy 控制器
 Not assigned ||| 未分配
-Choose Two Players in the game's title or pause menu: a second controller becomes Cappy's by itself, and so does the only controller while Mario plays on the keyboard. Or pick Cappy's controller here. While Cappy sits on Mario's head, his jump button makes Mario jump; his throw button sends him flying. Cappy has no motion controls yet. The choice lasts for this session. ||| 在游戏的标题菜单或暂停菜单中选择“双人游玩”：第二个控制器会自动归 Cappy 使用；如果 Mario 用键盘操作，唯一的控制器也会归 Cappy。也可以在这里选择 Cappy 的控制器。Cappy 在 Mario 头上时，他的跳跃键会让 Mario 跳跃；投掷键会让 Cappy 飞出去。Cappy 暂不支持体感操作。此选择仅在本次运行中有效。
+Choose Two Players in the game's title or pause menu: a second controller becomes Cappy's by itself, and so does the only controller while Mario plays on the keyboard. Or pick Cappy's controller here. While Cappy sits on Mario's head, his jump button makes Mario jump; his throw button sends him flying. Shaking his controller works as Mario's does. The choice lasts for this session. ||| 在游戏的标题菜单或暂停菜单中选择“双人游玩”：第二个控制器会自动归 Cappy 使用；如果 Mario 用键盘操作，唯一的控制器也会归 Cappy。也可以在这里选择 Cappy 的控制器。Cappy 在 Mario 头上时，他的跳跃键会让 Mario 跳跃；投掷键会让 Cappy 飞出去。摇晃 Cappy 的控制器与摇晃 Mario 的效果相同。此选择仅在本次运行中有效。
 Select a binding, then press the new button, key, mouse button or wheel. Esc (or 5 seconds) cancels. A button that's already in use swaps with the old one. ||| 选择一个绑定，然后按下新的按键、键位、鼠标按键或滚轮。Esc（或等待 5 秒）取消。已被占用的按键会与原绑定互换。
 Controller bindings reset to the defaults. ||| 控制器绑定已重置为默认值。
 Keyboard bindings reset to the defaults. ||| 键盘绑定已重置为默认值。
@@ -452,6 +468,8 @@ Move ||| 移动
 Settings ||| 设置
 YOUR SETTINGS ||| 您的设置
 Version ||| 版本
+Game-style mouse pointer ||| 游戏风格鼠标指针
+The mouse pointer in the game's look: red with a white edge, and the menus' cap beside it. Off: the system's own arrow. ||| 采用游戏外观的鼠标指针：红色带白边，旁边是菜单中的帽子。关闭：使用系统自带的箭头。
 Mouse in menus ||| 菜单中的鼠标
 In the game's own menus (title, file select, pause menu, shops, dialogue, the map): left click or Enter confirms (A), right click, Esc or the mouse's Back button goes back (B), the wheel moves up and down (on the map it zooms). These are the same whatever the buttons are bound to for play. On the map, click a place to travel there, or hold the left button and drag to move the map. Not while you play. ||| 在游戏自身的菜单中（标题、存档选择、暂停菜单、商店、对话、地图）：左键或 Enter 确认（A），右键、Esc 或鼠标后退键返回（B），滚轮上下移动（在地图上缩放）。无论游玩时按键如何绑定，这些操作都不变。在地图上，点击一个地点即可前往，按住左键拖动可移动地图。游玩过程中无效。
 HUD and menu quality ||| HUD 和菜单质量
@@ -584,3 +602,40 @@ Dark mode ||| 深色模式
 Shows this menu and the start page in dark colours. The PC Settings page in the game's own Options stays light, like the game's pages. Changes at once. ||| 以深色显示此菜单和开始页面。游戏自带选项中的“PC Settings”页面保持浅色，与游戏页面一致。立即生效。
 Dark colours for this menu and the start page. ||| 此菜单和开始页面使用深色。
 Off (the default). On if the light page is too bright for you. ||| 关（默认）。如果觉得浅色页面太亮，请打开。
+Extended memory ||| 扩展内存
+For HD texture packs. On: the game gets up to 8 GB of memory instead of the Switch's 3.25 GB (6 GB on a PC with less than 12 GB of RAM), and its models and textures get most of it - with or without the pack's own memory patch. Without it, a big pack stops the game with a memory error. On Linux it can lower the frame rate a lot in busy places, so turn it on only for a pack that needs it. Off (the default): as on the Switch. Applies at the next start. ||| 用于高清材质包。开：游戏最多可使用 8 GB 内存，而不是 Switch 的 3.25 GB（内存少于 12 GB 的电脑为 6 GB），其中大部分分给模型和材质，无论材质包是否带有自己的内存补丁。不开启时，较大的材质包会使游戏因内存错误而停止。在 Linux 上，复杂场景的帧率可能大幅下降，因此只在材质包需要时开启。关（默认）：与 Switch 相同。下次启动时生效。
+Lets the game use up to 8 GB of memory instead of the Switch's 3.25 GB (applies at the next start). ||| 让游戏最多使用 8 GB 内存，而不是 Switch 的 3.25 GB（下次启动时生效）。
+Tutorial videos ||| 教程视频
+The game's tutorial videos in the lower-right corner, such as a new move when it first appears. Off: they are not drawn; the game's tutorial text and button prompts stay. Changes at once. ||| 游戏右下角的教程视频，例如新动作首次出现时的演示。关：不绘制视频；游戏的教程文字和按键提示仍然保留。立即生效。
+The game's tutorial videos in the lower-right corner, such as a new move when it first appears. ||| 游戏右下角的教程视频，例如新动作首次出现时的演示。
+On (the default). Off hides the video; the game's tutorial text and button prompts stay. ||| 开（默认）。关会隐藏视频；游戏的教程文字和按键提示仍然保留。
+Snapshot Mode camera speed ||| 拍照模式镜头速度
+How fast the right stick and the mouse turn the camera in Snapshot Mode, on top of their own speeds: the game's camera sensitivity doesn't count there. Lower to line up a picture. Changes at once. ||| 拍照模式中右摇杆和鼠标转动镜头的速度，在它们各自的速度之上计算：游戏的镜头灵敏度在该模式中不起作用。调低可更方便地构图。立即生效。
+How fast the camera turns while you take a picture. ||| 拍照时镜头转动的速度。
+100% (the default). 30-50% to line up pictures. ||| 100%（默认）。构图时用 30-50%。
+Delete, or None next to the binding, leaves it without a button or key. ||| 按 Delete 或点击绑定旁边的“无”，即可不设置按键。
+Off (the default). On with an HD texture pack. ||| 关（默认）。使用高清材质包时打开。
+Buttons and keys ||| 按键与键位
+Press it now... ||| 请按下……
+3D display ||| 3D 显示
+Stereoscopic 3D: the scene drawn once for each eye, for a 3D screen, TV or projector. ||| 立体 3D：为每只眼睛各绘制一次场景，适用于 3D 屏幕、电视或投影仪。
+Off (the default) without a 3D display. It is about twice the work for the graphics card. ||| 没有 3D 显示设备时关闭（默认）。显卡的工作量约为两倍。
+3D depth ||| 3D 深度
+How strong the 3D effect is. ||| 3D 效果的强度。
+1.5% (the default) on a monitor, 2-3% on a TV across the room. ||| 显示器用 1.5%（默认），隔着房间看电视用 2-3%。
+Auto convergence ||| 自动会聚
+Keeps what the camera looks at at the depth of the screen, also in cutscenes. ||| 让镜头注视的对象保持在屏幕深度，过场动画中也是如此。
+Screen depth ||| 屏幕深度
+Moves the whole picture nearer or farther than the screen (with Auto convergence). ||| 将整个画面移到屏幕前方或后方（使用自动会聚时）。
+100% (the default): Mario at the screen. ||| 100%（默认）：马力欧位于屏幕处。
+Screen distance ||| 屏幕距离
+How far away the depth of the screen is when Auto convergence is off. ||| 关闭自动会聚时，屏幕深度所在的距离。
+1000 (the default). ||| 1000（默认）。
+3D at the full frame rate ||| 全帧率 3D
+A 3D picture for every frame instead of every second one. ||| 每一帧都生成 3D 画面，而不是每两帧一次。
+Off (the default) for a steady rate. On with a fast PC. ||| 关闭（默认）以保持帧率稳定。电脑性能强时可开启。
+Swap eyes ||| 交换左右眼
+Exchanges the left and the right picture. ||| 交换左右画面。
+Off (the default). On if far things look nearer than close ones. ||| 关闭（默认）。如果远处的东西看起来比近处更近，请开启。
+Side by side ||| 左右并排
+Over / under ||| 上下排列

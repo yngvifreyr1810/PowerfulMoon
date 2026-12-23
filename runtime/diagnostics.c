@@ -279,7 +279,7 @@ static void classify(bool crashed, char *head, size_t hn, char *advice, size_t a
     } else if (fatal && (vk || has(msg, "Vulkan") || has(msg, "VK_"))) {
         if (vk) snprintf(head, hn, "Graphics driver error (Vulkan error %d)", vk);
         else snprintf(head, hn, "Graphics driver error (Vulkan)");
-        snprintf(advice, an, "%s The game needs Vulkan 1.3.", driver);
+        snprintf(advice, an, "%s The game needs Vulkan 1.3 (or 1.2 with the extended dynamic state extensions).", driver);
     } else if (code == 0xc000001d || code == 0xc0000096 || sig == 4) {
         char cpu[128], feats[128];
         cpu_description(cpu);

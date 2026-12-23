@@ -179,7 +179,7 @@ fi
 
 # Discord activity: a stand-in for the Discord app's pipe answers the handshake with a plain and a long profile (up to
 # 1.3.4 a long one - an avatar decoration, a nameplate - failed without a word). Seconds; skipped while Discord runs.
-if [ -n "${GATE_141:-}" ] && [ -n "${GATE_SAVES:-}" ] && ! tasklist //FI "IMAGENAME eq Discord.exe" | grep -qi "discord.exe"; then
+if [ -n "${GATE_141:-}" ] && [ -n "${GATE_SAVES:-}" ] && ! tasklist /FI "IMAGENAME eq Discord.exe" | grep -qi "discord.exe"; then
     say "3e/7  Discord activity (tools/test_discord.py)"
     python tools/test_discord.py --exe "$WORK/win/Super Odyssey PC Recomp/SuperOdysseyRecomp.exe" --data-root "$GATE_141" \
         --save "$GATE_SAVES/cap" --sizes 380,9000 || { echo "Discord activity test failed - not releasing"; exit 1; }

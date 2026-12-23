@@ -3025,13 +3025,34 @@ ShaderInfo *maxwell_translate(const uint8_t *blob, size_t max_size, int stage, c
         c->nblk = end + 4;
         // Ordered blocks: the switch in a loop made one merge of every register's value from every block (each jump
         // goes back through the loop): Odyssey's largest fragment shader (~35,700 instructions, 1,419 blocks, all
-        // jumps forward) took NVIDIA's compiler 147 s and ~11 GB, AMD's longer. Instead each block is
-        // `if (pc == n) { pc = n + 1; do { ... } while (false); }` in code order: a jump sets pc and leaves its block,
-        // the blocks after it check pc in the same pass, a jump back takes another pass of the loop. Only for programs
-        // of many blocks (their caches are the ones that change). ODYSSEY_ORDERED_BLOCKS=<n>: from n blocks (0: never).
+        // jumps forward) took NVIDIA's compiler 147 s and ~11 GB, AMD's longer. Even small fragment shaders with
+        // discard (`KIL`) in a non-entry block (3 blocks: heat haze fs c70e592a5c1fa568, with `continue` inside
+        // `if (p0)` falling through to `case 1u: discard;`) hit a 380-490 ms/frame (2 FPS) NVIDIA driver stall on
+        // RTX 2060 / 3070 Ti / 3080 Ti / 4050 Laptop (#308/#310/#317) when emitted as `switch (pc)` inside the
+        // `guard` loop; ordered blocks drop it straight back to 60 FPS while keeping >95% of the pipeline seed valid.
+        // Instead each block is `if (pc == n) { pc = n + 1; do { ... } while (false); }` in code order: a jump sets
+        // pc and leaves its block, the blocks after it check pc in the same pass, a jump back takes another pass of
+        // the loop. ODYSSEY_ORDERED_BLOCKS=<n>: from n blocks (0: never; default 256, plus fragment shaders with
+        // discard in a non-entry block).
+        bool kil_in_later_blk = false;
+        if (stage == STAGE_FRAGMENT && next >= 2) {
+            for (size_t i = 0; i < end; i++) {
+                if (i % 4 == 0) continue;
+                if (blk_of[i] != 0xFFFF && blk_of[i] > 0 && (((const uint64_t *)code)[i] & 0xfff0000000000000ull) == 0xe330000000000000ull) {
+                    kil_in_later_blk = true;
+                    break;
+                }
+            }
+        }
         static long ordered_min = -1;
         if (ordered_min < 0) ordered_min = getenv("ODYSSEY_ORDERED_BLOCKS") ? atol(getenv("ODYSSEY_ORDERED_BLOCKS")) : 256;
-        c->ordered = ordered_min > 0 && next >= ordered_min;
+        // The discard rule separately (ODYSSEY_ORDERED_KIL=0: off; default 1: as written): on AMD for Windows the
+        // ordered form of that fragment shader stops the GPU during the LavaWorldHomeStage load (#345, #348), while
+        // the large shaders' ordered form plays (1.4.10-1.5.0 ran the other kingdoms with it), so the quirk there
+        // turns off just this rule.
+        static long ordered_kil = -1;
+        if (ordered_kil < 0) ordered_kil = getenv("ODYSSEY_ORDERED_KIL") ? atol(getenv("ODYSSEY_ORDERED_KIL")) : 1;
+        c->ordered = ordered_min > 0 && (next >= ordered_min || (kil_in_later_blk && ordered_kil));
         c->nblocks = next;
     }
     // GLSL: a forward BRA over code that holds no label becomes an if block around that code, closed right before the

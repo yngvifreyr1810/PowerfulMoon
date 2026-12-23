@@ -91,8 +91,10 @@ extern "C" const char *tr_fmt(const char *en) {
     fmt_convs(en, a, sizeof a), fmt_convs(t, b, sizeof b);
     return strcmp(a, b) ? en : t;
 }
+static thread_local bool g_english;
+extern "C" void i18n_english(bool on) { g_english = on; }
 extern "C" const char *tr(const char *en) {
-    if (!en || !*en) return en;
+    if (!en || !*en || g_english) return en;
     std::call_once(g_once, init);
     if (g_dump) {
         std::lock_guard<std::mutex> l(g_dump_mx);
