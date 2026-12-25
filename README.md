@@ -3,12 +3,14 @@
 <p align="center">
   <a href="https://github.com/yngvifreyr1810/PowerfulMoon/releases/latest"><b>Download PowerfulMoon</b></a> ·
   <a href="#install">Install</a> ·
+  <a href="#powerfulmoon-features">PowerfulMoon features</a> ·
   <a href="#features">Features</a> ·
   <a href="#how-it-works">How it works</a> ·
   <a href="#performance">Performance</a> ·
   <a href="#known-issues">Known issues</a> ·
   <a href="docs/STATUS.md">Status</a> ·
   <a href="docs/ENGINEERING-NOTES.md">Engineering notes</a> ·
+  <a href="#credits">Credits</a> ·
   <a href="https://github.com/yngvifreyr1810/PowerfulMoon/issues">PowerfulMoon issues</a>
 </p>
 
@@ -36,6 +38,17 @@ and NVN graphics are reimplemented on Vulkan.
 > **Early preview.** The whole game is playable, but some places still have trouble ([Known issues](#known-issues)).
 > Above 60 FPS is less smooth than 60; if something breaks at a high frame rate, set **Performance > Frame rate** to 60
 > for that moment and report it.
+
+## PowerfulMoon features
+
+Additions maintained by this fork on top of [Super Odyssey PC Recomp](https://github.com/Simon3Sarkis/super-odyssey-pc-recomp):
+
+- **Display refresh / VRR fix** (`runtime/nvn/vulkan/device.c`): prefers exclusive fullscreen mode and the nominal desktop refresh rate over Windows' instantaneous VRR report so **Match display** and high-refresh pacing stay stable.
+- **Motion gesture filter & orientation stability** (`runtime/hle/motion_gate.h`, `runtime/hle/input.c`, `runtime/settings.c`): configurable **Gesture filter** (`Off` / `Moderate` / `Strong`), orientation filter reset on `motion_begin()`, `dt`-scaled clamped Mahony integral correction, and unsigned timestamp underflow guarding across Mario/Cappy and Joy-Con pairs.
+- **Controller vibration gain up to 200%** (`runtime/hle/input.c`, `runtime/settings.c`, `runtime/ui/menu.mm`): extends **Vibration strength** to `25%–200%` with `[0, 1]` clamping across standard 2-motor rumble, Switch 2 Bluetooth HD rumble, and DualSense HD haptics (RenHDrum).
+- **DLSS Frame Generation on 60 or 90 FPS presets** (`runtime/ui/menu.mm`, `runtime/nvn/vulkan/sl_glue.cpp`): allows enabling DLSS Frame Generation at 60 or 90 FPS with extended Streamline telemetry.
+- **Clean-install shader cache reset & import resilience** (`runtime/nvn/vulkan/shaders.c`, `runtime/ui/setup.mm`, `runtime/nvn/vulkan/exec.c`, `runtime/romfs_read.c`): `vk_shader_cache_reset()` closes `pk_out` and `pk_in_pool` when switching data folders (alongside upstream's `vk_driver_cache_here()`), guards `lazy = lazy && lazy_modules()`, and skips oversized unrelated files during RomFS scanning.
+- **RecompLauncher & release automation** (`recomplauncher.json`, `release.json`, `tools/automation/`): sets `"handles_discord_presence": true` for RecompLauncher ([#79](https://github.com/yngvifreyr1810/PowerfulMoon/pull/79)), tracks upstream releases automatically (`upstream-watch.yml`), verifies release identity and upstream shader seed hashes, and audits packaged artifacts.
 
 ## Features
 
@@ -287,6 +300,8 @@ separate checkouts and brought over by hand. See [CONTRIBUTING.md](CONTRIBUTING.
 
 ## Credits
 
+- **[Super Odyssey PC Recomp](https://github.com/Simon3Sarkis/super-odyssey-pc-recomp)** by [Simon3Sarkis](https://github.com/Simon3Sarkis) and contributors - the active upstream project PowerfulMoon follows and builds upon (MIT).
+- **PowerfulMoon fork** - maintained by [yngvifreyr1810](https://github.com/yngvifreyr1810), with community contributions including [Xarishark](https://github.com/Xarishark) (`recomplauncher.json` Discord presence flag, [#79](https://github.com/yngvifreyr1810/PowerfulMoon/pull/79)).
 - **Power Moon Recomp** contributors - the Super Mario Odyssey port this project continues (MIT; original repository no
   longer online). **[LAS Recomp](https://github.com/peiikai/LASRecomp)** by Peiikai and contributors - the static
   recompiler, runtime, renderer and frame interpolation it is built on (MIT).
