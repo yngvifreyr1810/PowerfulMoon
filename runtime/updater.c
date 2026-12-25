@@ -122,11 +122,12 @@ static int curl_transfer(const char *url, const char *out, bool api, uint64_t to
     int n = 0;
     argv[n++] = "curl", argv[n++] = "-sSL", argv[n++] = "--proto", argv[n++] = "=https", argv[n++] = "--proto-redir";
     argv[n++] = "=https", argv[n++] = "--connect-timeout", argv[n++] = "15", argv[n++] = "--max-time";
-    argv[n++] = api ? "30" : limit ? "60" : "3600", argv[n++] = "-A", argv[n++] = "SuperOdysseyRecomp-Updater";  // (nothing about the player)
+    argv[n++] = api ? "30" : limit ? "600" : "3600", argv[n++] = "-A", argv[n++] = "SuperOdysseyRecomp-Updater";  // (nothing about the player)
     if (api) argv[n++] = "-H", argv[n++] = "Accept: application/vnd.github+json";
     if (limit) {
         snprintf(max_size, sizeof max_size, "%llu", (unsigned long long)limit);
         argv[n++] = "--max-filesize", argv[n++] = max_size;
+        argv[n++] = "--speed-limit", argv[n++] = "1", argv[n++] = "--speed-time", argv[n++] = "30";  // (a server that sends nothing)
     }
     argv[n++] = "-o", argv[n++] = out, argv[n++] = "-w", argv[n++] = "%{http_code}", argv[n++] = "--", argv[n++] = url;
     argv[n] = NULL;
@@ -363,13 +364,15 @@ static void *check_thread(void *arg) {
     pthread_mutex_lock(&g_lock);
     snprintf(g_st.latest, sizeof g_st.latest, "%s", tag);
     snprintf(g_st.page, sizeof g_st.page, "%s", page);
-    snprintf(g_zip_url, sizeof g_zip_url, "%s", zip);
+    snprintf(g_zip_url, sizeof g_zip_url, "%s", sha[0] ? zip : "");  // (no URL: nothing to install, updater_status)
     snprintf(g_zip_sha, sizeof g_zip_sha, "%s", sha);
     g_zip_size = size;
     pthread_mutex_unlock(&g_lock);
     if (!tag[0]) set_state(UPD_FAILED, "The release list didn't make sense.");
     else if (!newer(tag, APP_VERSION)) set_state(UPD_LATEST, NULL);
     else if (!zip[0]) set_state(UPD_FAILED, "The newest release has no " DOWNLOAD_NAME " yet.");
+    else if (!sha[0])  // (nothing to check the download against: never installed from here)
+        set_state(UPD_FAILED, "The newest release lists no checksum. Download it from the project page.");
     else set_state(UPD_AVAILABLE, NULL);
     LOG("[update] newest release %s (this is %s)%s\n", tag[0] ? tag : "?", APP_VERSION, zip[0] ? "" : ", no " DOWNLOAD_NAME);
     g_busy = 0;

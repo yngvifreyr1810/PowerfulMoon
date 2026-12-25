@@ -791,6 +791,7 @@ void menu_tabs_draw(float scale, ImFont *font, ImFont *font_big, bool, void (*pr
 #ifndef __APPLE__
 extern "C" bool vk_prepare_due(void);
 extern "C" bool vk_prepare_variants_only(void);  // (device.c: only the settings' shader variants are due)
+extern "C" void vk_driver_cache_here(void);
 extern "C" void vk_prepare_skip_this_start(void);
 enum { PREP_NONE, PREP_ASK, PREP_RUN, PREP_DONE };
 static std::atomic<int> g_prep{PREP_NONE}, g_prep_phase{0}, g_prep_done{0}, g_prep_total{0}, g_prep_code{0};
@@ -1746,11 +1747,11 @@ bool setup_run(const char *root) {
                 if (ok) {
 #ifndef __APPLE__
                     vk_shader_cache_reset();
+                    vk_driver_cache_here();  // (device.c: it goes along)
 #endif
                     g_here = rt_data_root();
                     g_dest.clear();
-                }
-                else g_notice = "That folder can't be used (Program Files needs admin rights). Choose a folder you own, "
+                } else g_notice = "That folder can't be used (Program Files needs admin rights). Choose a folder you own, "
                                 "e.g. in Documents or on another drive.", g_notice_row = ROW_DEST;
             }
             pthread_mutex_unlock(&g_lock);

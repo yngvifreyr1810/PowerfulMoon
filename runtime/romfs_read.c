@@ -235,6 +235,41 @@ static int sarc_entry_cmp(const void *a, const void *b) {
 
 static void put32(uint8_t *p, uint32_t v) { p[0] = (uint8_t)v, p[1] = (uint8_t)(v >> 8), p[2] = (uint8_t)(v >> 16), p[3] = (uint8_t)(v >> 24); }
 
+// The nodes of `all` (names and data unchanged) as one SARC: sorted by name hash with `key`, each file at its own alignment
+static uint8_t *sarc_write(SarcEntry *all, int n, uint32_t key, size_t *out_n) {
+    for (int i = 0; i < n; i++) all[i].hash = sarc_hash(all[i].name, key);
+    qsort(all, (size_t)n, sizeof *all, sarc_entry_cmp);
+    size_t names = 0, align = 4;
+    for (int i = 0; i < n; i++) {
+        names += (strlen(all[i].name) + 4) & ~(size_t)3;
+        if (all[i].align > align) align = all[i].align;
+    }
+    size_t head = 0x20 + (size_t)n * 16 + 8 + names, data = (head + align - 1) & ~(align - 1), end = 0;
+    for (int i = 0; i < n; i++) end = ((end + all[i].align - 1) & ~((size_t)all[i].align - 1)) + all[i].size;
+    size_t total = data + end;
+    uint8_t *res = calloc(1, total);
+    if (!res) return NULL;
+    memcpy(res, "SARC", 4), res[4] = 0x14, res[6] = 0xFF, res[7] = 0xFE;
+    put32(res + 8, (uint32_t)total), put32(res + 0xC, (uint32_t)data), res[0x10] = 0, res[0x11] = 1;
+    memcpy(res + 0x14, "SFAT", 4), res[0x18] = 0xC, res[0x1a] = (uint8_t)n, res[0x1b] = (uint8_t)(n >> 8);
+    put32(res + 0x1c, key);
+    uint8_t *nt = res + 0x20 + (size_t)n * 16;
+    memcpy(nt, "SFNT", 4), nt[4] = 8;
+    size_t np = 0, dp = 0;
+    for (int i = 0; i < n; i++) {
+        uint8_t *e = res + 0x20 + (size_t)i * 16;
+        dp = (dp + all[i].align - 1) & ~((size_t)all[i].align - 1);
+        put32(e, all[i].hash), put32(e + 4, 0x01000000u | (uint32_t)(np / 4));
+        put32(e + 8, (uint32_t)dp), put32(e + 12, (uint32_t)(dp + all[i].size));
+        strcpy((char *)nt + 8 + np, all[i].name);
+        np += (strlen(all[i].name) + 4) & ~(size_t)3;
+        memcpy(res + data + dp, all[i].data, all[i].size);
+        dp += all[i].size;
+    }
+    *out_n = total;
+    return res;
+}
+
 uint8_t *sarc_fill_missing(const uint8_t *mod, size_t mod_n, const uint8_t *orig, size_t orig_n, size_t *out_n, int *added) {
     *added = 0;
     SarcEntry *m = NULL, *o = NULL;
@@ -249,39 +284,124 @@ uint8_t *sarc_fill_missing(const uint8_t *mod, size_t mod_n, const uint8_t *orig
         for (int k = 0; k < nm && !have; k++) have = !strcmp(m[k].name, o[i].name);
         if (!have) all[n++] = o[i], (*added)++;
     }
-    uint8_t *res = NULL;
-    if (*added) {
-        for (int i = 0; i < n; i++) all[i].hash = sarc_hash(all[i].name, key);
-        qsort(all, (size_t)n, sizeof *all, sarc_entry_cmp);
-        size_t names = 0, align = 4;
-        for (int i = 0; i < n; i++) {
-            names += (strlen(all[i].name) + 4) & ~(size_t)3;
-            if (all[i].align > align) align = all[i].align;
-        }
-        size_t head = 0x20 + (size_t)n * 16 + 8 + names, data = (head + align - 1) & ~(align - 1), end = 0;
-        for (int i = 0; i < n; i++) end = ((end + all[i].align - 1) & ~((size_t)all[i].align - 1)) + all[i].size;
-        size_t total = data + end;
-        res = calloc(1, total);
-        memcpy(res, "SARC", 4), res[4] = 0x14, res[6] = 0xFF, res[7] = 0xFE;
-        put32(res + 8, (uint32_t)total), put32(res + 0xC, (uint32_t)data), res[0x10] = 0, res[0x11] = 1;
-        memcpy(res + 0x14, "SFAT", 4), res[0x18] = 0xC, res[0x1a] = (uint8_t)n, res[0x1b] = (uint8_t)(n >> 8);
-        put32(res + 0x1c, key);
-        uint8_t *nt = res + 0x20 + (size_t)n * 16;
-        memcpy(nt, "SFNT", 4), nt[4] = 8;
-        size_t np = 0, dp = 0;
-        for (int i = 0; i < n; i++) {
-            uint8_t *e = res + 0x20 + (size_t)i * 16;
-            dp = (dp + all[i].align - 1) & ~((size_t)all[i].align - 1);
-            put32(e, all[i].hash), put32(e + 4, 0x01000000u | (uint32_t)(np / 4));
-            put32(e + 8, (uint32_t)dp), put32(e + 12, (uint32_t)(dp + all[i].size));
-            strcpy((char *)nt + 8 + np, all[i].name);
-            np += (strlen(all[i].name) + 4) & ~(size_t)3;
-            memcpy(res + data + dp, all[i].data, all[i].size);
-            dp += all[i].size;
-        }
-        *out_n = total;
-    }
+    uint8_t *res = *added ? sarc_write(all, n, key, out_n) : NULL;
     free(all), free(m), free(o);
+    return res;
+}
+
+// ---- a mod's texts (MessageData/*.szs) with the tags numbered as this game version numbers them
+// A tag in a text ("the achievement's name goes here") is a group and a number, and the names behind them are the
+// game's own (LocalizedData/Common/ProjectData.szs). 1.4.1 put WorldName into the String group as number 2, so every
+// later one moved up by one: 1.0.0 has nine (AchievementName is 8), 1.4.1 ten (it is 9). With texts of the other
+// version the game puts in the wrong name, and 1.0.0 crashes on number 9: it has no name for it, and al::ReplaceTag-
+// ProcessorBase::replaceNamedString reads the null one - Toadette's list of achievements with a translation made for
+// 1.4.1 (#341). Which numbering an archive has shows in its AchievementMessage.msbt, whose String tags are all
+// AchievementName. Returns the tags renumbered in place (0: already this version's, or no way to tell).
+typedef int (*TagVisitor)(uint8_t *number, int arg);
+
+static int msbt_string_tags(uint8_t *d, size_t n, TagVisitor visit, int arg) {
+    if (n < 0x20 || memcmp(d, "MsgStdBn", 8) || d[8] != 0xFF || d[9] != 0xFE || d[12] != 1) return 0;  // (UTF-16, little endian)
+    int sum = 0;
+    for (size_t o = 0x20; o + 16 <= n;) {
+        size_t size = le32(d + o + 4);
+        uint8_t *x = d + o + 16;
+        if (size > n - o - 16) return sum;
+        if (!memcmp(d + o, "TXT2", 4) && size >= 4) {
+            uint32_t count = le32(x);
+            if (count > (size - 4) / 4) return sum;
+            for (uint32_t k = 0; k < count; k++) {
+                size_t at = le32(x + 4 + k * 4), end = k + 1 < count ? le32(x + 8 + k * 4) : size;
+                if (at > end || end > size) return sum;
+                while (at + 2 <= end) {
+                    unsigned c = x[at] | x[at + 1] << 8;
+                    if (c == 0xE && at + 8 <= end) {  // tag: 0xE, group, number, parameter bytes, parameters
+                        if ((x[at + 2] | x[at + 3] << 8) == 5) sum += visit(x + at + 4, arg);
+                        at += 8 + (size_t)(x[at + 6] | x[at + 7] << 8);
+                    } else {
+                        at += c == 0xF ? 6 : 2;  // (0xF: a tag's end, group, number)
+                    }
+                }
+            }
+        }
+        o = (o + 16 + size + 15) & ~(size_t)15;
+    }
+    return sum;
+}
+
+static int tag_is(uint8_t *number, int arg) { return (number[0] | number[1] << 8) == arg; }
+static int tag_move(uint8_t *number, int by) {
+    int v = number[0] | number[1] << 8;
+    // (WorldName itself has no number in 1.0.0, and none of the texts 1.0.0 asks for holds it)
+    if (v < (by < 0 ? 3 : 2)) return 0;
+    v += by;
+    number[0] = (uint8_t)v, number[1] = (uint8_t)(v >> 8);
+    return 1;
+}
+
+static int message_tags(const SarcEntry *m, int nm, bool v100) {  // (their data: a copy of ours, changed in place)
+    int by = 0, moved = 0;
+    for (int i = 0; i < nm; i++) {
+        if (strcmp(m[i].name, "AchievementMessage.msbt")) continue;
+        uint8_t *d = (uint8_t *)(uintptr_t)m[i].data;
+        int old = msbt_string_tags(d, m[i].size, tag_is, 8), later = msbt_string_tags(d, m[i].size, tag_is, 9);
+        if (v100 && later && !old) by = -1;
+        if (!v100 && old && !later) by = 1;
+    }
+    for (int i = 0; by && i < nm; i++) moved += msbt_string_tags((uint8_t *)(uintptr_t)m[i].data, m[i].size, tag_move, by);
+    return moved;
+}
+
+int sarc_message_tags(uint8_t *mod, size_t mod_n, bool v100) {
+    SarcEntry *m = NULL;
+    uint32_t key;
+    int nm = sarc_entries(mod, mod_n, &m, &key), moved = message_tags(m, nm, v100);
+    free(m);
+    return moved;
+}
+
+int loose_message_tags(const SarcFile *files, int n, bool v100) {
+    SarcEntry *m = calloc(n > 0 ? (size_t)n : 1, sizeof *m);
+    if (!m) return 0;
+    for (int i = 0; i < n; i++) m[i].name = files[i].name, m[i].data = files[i].data, m[i].size = files[i].size;
+    int moved = message_tags(m, n, v100);
+    free(m);
+    return moved;
+}
+
+// ---- an archive from a mod's loose files (fs.c: a folder named like the archive, romfs/ObjectData/Mario.szs/)
+// A file's alignment when the game's archive doesn't give one: models and textures as the game's tools place them (the
+// GPU reads them in place), anything else at 8.
+static uint32_t loose_align(const char *name) {
+    const char *dot = strrchr(name, '.');
+    if (dot && (!strcmp(dot, ".bfres") || !strcmp(dot, ".bntx") || !strcmp(dot, ".bfsha"))) return 0x2000;
+    return 8;
+}
+
+uint8_t *sarc_with_files(const uint8_t *orig, size_t orig_n, const SarcFile *files, int nfiles, size_t *out_n,
+                         int *replaced, uint32_t *align) {
+    *replaced = 0;
+    SarcEntry *o = NULL;
+    uint32_t key = 0x65;
+    int no = 0;
+    if (orig && (no = sarc_entries(orig, orig_n, &o, &key)) < 0) return NULL;
+    SarcEntry *all = malloc(sizeof *all * (size_t)(no + nfiles + 1));
+    memcpy(all, o, sizeof *o * (size_t)no);
+    int n = no;
+    for (int i = 0; i < nfiles; i++) {
+        int at = -1;
+        for (int k = 0; k < no && at < 0; k++)
+            if (!strcmp(all[k].name, files[i].name)) at = k;
+        SarcEntry e = {files[i].name, files[i].data, files[i].size, loose_align(files[i].name), 0};
+        if (at < 0) { all[n++] = e; continue; }
+        if (all[at].align > e.align) e.align = all[at].align;  // (at least the alignment the game's file had)
+        all[at] = e;
+        (*replaced)++;
+    }
+    *align = 4;
+    for (int i = 0; i < n; i++)
+        if (all[i].align > *align) *align = all[i].align;
+    uint8_t *res = n ? sarc_write(all, n, key, out_n) : NULL;
+    free(all), free(o);
     return res;
 }
 
